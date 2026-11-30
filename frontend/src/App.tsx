@@ -74,6 +74,7 @@ interface ChainFreshness {
   last_promo_run?: string | null;
   last_stores_run?: string | null;
   tracked_stores_count: number;
+  stores_without_data?: number;
   fresh_stores_count: number;
   is_stale: boolean;
   is_promo_stale?: boolean;
@@ -81,6 +82,7 @@ interface ChainFreshness {
 
 interface FreshnessInfo {
   total_tracked_stores: number;
+  stores_without_data?: number;
   chains: ChainFreshness[];
 }
 
@@ -369,19 +371,28 @@ export default function App() {
 
         {freshness && freshness.chains.length > 0 && (
           <div className="flex flex-wrap gap-1.5 mb-3 text-xs">
-            {freshness.chains.map((ch) => (
-              <span
-                key={ch.chain_id}
-                className={
-                  ch.is_stale
-                    ? "bg-amber-100 text-amber-900 border border-amber-300 px-2.5 py-0.5 rounded-full"
-                    : "bg-slate-100 text-slate-700 border border-slate-200 px-2.5 py-0.5 rounded-full"
-                }
-              >
-                {ch.name_he}: {ch.fresh_stores_count}/{ch.tracked_stores_count} סניפים ·{" "}
-                {formatRelativeTime(ch.last_successful_run)}
-              </span>
-            ))}
+            {freshness.chains.map((ch) => {
+              const withoutData = ch.stores_without_data ?? 0;
+              const syncedStores = Math.max(0, ch.tracked_stores_count - withoutData);
+              return (
+                <span
+                  key={ch.chain_id}
+                  title={
+                    withoutData > 0
+                      ? `${withoutData} סניפים במעקב טרם פרסמו קובץ מחירים ואינם נספרים`
+                      : undefined
+                  }
+                  className={
+                    ch.is_stale
+                      ? "bg-amber-100 text-amber-900 border border-amber-300 px-2.5 py-0.5 rounded-full"
+                      : "bg-slate-100 text-slate-700 border border-slate-200 px-2.5 py-0.5 rounded-full"
+                  }
+                >
+                  {ch.name_he}: {ch.fresh_stores_count}/{syncedStores} סניפים ·{" "}
+                  {formatRelativeTime(ch.last_successful_run)}
+                </span>
+              );
+            })}
           </div>
         )}
 
@@ -543,7 +554,10 @@ export default function App() {
 
         {products.map((prod) => {
           const sizeText = formatUnitLabel(prod.normalized_amount, prod.normalized_unit, prod.pack_count);
-          const hideUnitPrice = Boolean(prod.size_conflict || prod.price_ratio_suspect);
+          const hasAnyUnitPrice = prod.store_prices.some(
+            (sp) => sp.price_per_100 !== null || sp.price_per_unit !== null
+          );
+          const hideUnitPrice = Boolean(prod.size_conflict) || (Boolean(prod.price_ratio_suspect) && !hasAnyUnitPrice);
           return (
             <article key={prod.barcode} className="bg-white rounded-2xl shadow-sm border border-slate-200 p-4">
               <div className="flex items-center gap-4 mb-3">
@@ -567,7 +581,11 @@ export default function App() {
                     )}
                     {prod.price_ratio_suspect && (
                       <span
-                        title="פער מחיר חריג (מעל פי 2.5) בין הרשתות לברקוד זה — ייתכן הבדל ביחידת המכירה או התנגשות ברקוד פנימי, ולכן מחיר ליחידת מידה הוסתר"
+                        title={
+                          hideUnitPrice
+                            ? "פער מחיר חריג (מעל פי 2.5) וחשד להתנגשות ברקוד/יחידת מכירה בין הרשתות — מחיר ליחידת מידה הוסתר"
+                            : "פער מחיר גבוה (מעל פי 2.5) בין הרשתות למוצר זה"
+                        }
                         className="text-[11px] bg-rose-100 text-rose-900 border border-rose-300 px-2 py-0.5 rounded-full font-medium"
                       >
                         פער מחיר חריג בין רשתות

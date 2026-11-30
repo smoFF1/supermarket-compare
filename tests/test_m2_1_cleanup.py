@@ -338,12 +338,16 @@ def test_m2_1_freshness_least_seen_at_per_store_list_and_thursday_night_on_sunda
     try:
         fresh_sun = compute_system_freshness(db_sess, now_utc=sunday_15_il_utc)
         assert fresh_sun.chains[0].threshold_hours == 72
+        assert fresh_sun.stores_without_data == 1
+        assert fresh_sun.chains[0].stores_without_data == 1
+        assert fresh_sun.chains[0].fresh_stores_pct == 100.0
+        assert fresh_sun.chains[0].is_stale is False
         by_sc_sun = {st.store_code: st for st in fresh_sun.stores}
         assert by_sc_sun["50"].last_file_published_at == thu_pub_utc
         assert by_sc_sun["50"].stale is False
-        # Store 718 has no PriceFull yet -> stale=True
+        # Store 718 has no PriceFull yet -> counted in stores_without_data, not flagged stale
         assert by_sc_sun["718"].last_file_published_at is None
-        assert by_sc_sun["718"].stale is True
+        assert by_sc_sun["718"].stale is False
 
         # Check on Monday 2026-11-30 10:00 IL (08:00 UTC): 85h > 48h weekday threshold -> STALE!
         monday_10_il_utc = dt.datetime(2026, 11, 30, 8, 0, 0, tzinfo=dt.timezone.utc)
@@ -407,7 +411,7 @@ def test_m2_1_price_ratio_suspect_hides_unit_price_and_excludes_from_category_ra
     shuf_pf = tmp_path / f"PriceFull7290027600007-002-018-{today_ymd}-000500.xml"
     shuf_pf.write_text(
         "<Root><ChainID>7290027600007</ChainID><SubChainID>002</SubChainID><StoreID>018</StoreID><Items>"
-        "<Item><ItemCode>7290000042442</ItemCode><ItemName>משקה חשוד 1 ליטר</ItemName><bIsWeighted>0</bIsWeighted><UnitQty>מיליליטר</UnitQty><Quantity>1000</Quantity><ItemPrice>18.00</ItemPrice></Item>"
+        "<Item><ItemCode>7290000042442</ItemCode><ItemName>מארז שישיית בקבוקים מיוחדת</ItemName><bIsWeighted>0</bIsWeighted><UnitQty>מיליליטר</UnitQty><Quantity>1000</Quantity><ItemPrice>18.00</ItemPrice></Item>"
         "<Item><ItemCode>7290000042459</ItemCode><ItemName>חלב רגיל 1 ליטר</ItemName><bIsWeighted>0</bIsWeighted><UnitQty>מיליליטר</UnitQty><Quantity>1000</Quantity><ItemPrice>7.20</ItemPrice></Item>"
         "</Items></Root>",
         encoding="utf-8",

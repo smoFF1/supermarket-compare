@@ -24,7 +24,7 @@ from app.etl.images import (
     local_image_disk_path,
     local_image_rel_url,
 )
-from app.etl.normalize import ISRAEL_TZ, normalize_search_text
+from app.etl.normalize import ISRAEL_TZ, is_suspect_price_mismatch, normalize_search_text
 from app.schemas import (
     CategoryOut,
     ChainFreshnessOut,
@@ -62,6 +62,32 @@ def _warm_unchecked_images_bg(raw_dir: Path, barcodes: list[str]) -> None:
     finally:
         with _INFLIGHT_RESOLVE_LOCK:
             _INFLIGHT_RESOLVE_BARCODES.difference_update(barcodes)
+
+
+def _find_mismatch_suspect_barcodes(db: Session, suspect_barcodes: list[str]) -> set[str]:
+    """Among barcodes already flagged `price_ratio_suspect=True` (ratio > 2.5), return the subset
+    that also look like a barcode/pack mismatch (`^729000000\\d{4}$`, `^977`, or token Jaccard < 0.35)."""
+    if not suspect_barcodes:
+        return set()
+    obs_rows = db.execute(
+        text(
+            """
+            SELECT barcode, raw_name
+              FROM product_name_observations
+             WHERE barcode = ANY(:bcs)
+             ORDER BY barcode ASC, chain_id ASC;
+            """
+        ),
+        {"bcs": suspect_barcodes},
+    ).mappings()
+    names_by_bc: dict[str, list[str]] = {}
+    for r in obs_rows:
+        names_by_bc.setdefault(str(r["barcode"]), []).append(str(r["raw_name"]))
+    return {
+        bc
+        for bc in suspect_barcodes
+        if is_suspect_price_mismatch(bc, names_by_bc.get(bc, []))
+    }
 
 
 def _freshness_threshold_hours(now_utc: dt.datetime) -> float:
@@ -164,6 +190,7 @@ def get_nearby_stores(
               WHERE s.is_tracked = TRUE
                 AND c.is_active = TRUE
                 AND s.location IS NOT NULL
+                AND s.last_file_published_at IS NOT NULL
                 AND ST_DWithin(
                       s.location,
                       ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography,
@@ -319,12 +346,16 @@ def _fetch_prices_for_barcodes(
                 )
             )
 
+    suspect_bcs = sorted({str(r["barcode"]) for r in rows if r["price_ratio_suspect"]})
+    mismatch_bcs = _find_mismatch_suspect_barcodes(db, suspect_bcs)
+
     by_bc: dict[str, list[StorePriceOfferOut]] = {}
     for r in rows:
         seen = r["last_seen_at"]
         pub_at = r["last_file_published_at"]
-        hide_unit_price = bool(r["size_conflict"]) or bool(r["price_ratio_suspect"])
-        promos = promos_by_pair.get((int(r["store_id"]), str(r["barcode"])), [])
+        bc_str = str(r["barcode"])
+        hide_unit_price = bool(r["size_conflict"]) or (bc_str in mismatch_bcs)
+        promos = promos_by_pair.get((int(r["store_id"]), bc_str), [])
         general_promos = [p for p in promos if not p.is_club_only]
         club_promos = [p for p in promos if p.is_club_only]
         offer = StorePriceOfferOut(
@@ -340,7 +371,7 @@ def _fetch_prices_for_barcodes(
             match_quality=r["match_quality"],
             distance_km=float(r["distance_km"]) if r["distance_km"] is not None else None,
             price=Decimal(str(r["price"])),
-            # Suppress misleading unit price on size_conflict or cross-chain price_ratio_suspect
+            # Suppress misleading unit price on size_conflict or suspect barcode/name mismatch
             price_per_100=(
                 Decimal(str(r["price_per_100"]))
                 if (r["price_per_100"] is not None and not hide_unit_price)
@@ -368,10 +399,11 @@ def select_category_candidates(
     target_unit: str,
     store_ids: list[int] | None = None,
 ) -> list[dict[str, object]]:
-    """Select eligible CATEGORY ranking candidates per SPEC Section 7 & M2.1.
+    """Select eligible CATEGORY ranking candidates per SPEC Section 7 & M2.2.
 
     Excludes `classification_status = 'NEEDS_REVIEW'`, `size_conflict = TRUE`,
-    and `price_ratio_suspect = TRUE`.
+    and `price_ratio_suspect = TRUE` items that also fail the barcode/Jaccard mismatch check
+    (matching-name high-ratio items such as Listerine remain eligible).
     """
     if target_unit not in ("g", "ml", "unit"):
         raise ValueError(f"Unsupported target_unit: {target_unit}")
@@ -396,6 +428,7 @@ def select_category_candidates(
                    v.normalized_amount,
                    v.normalized_unit,
                    v.pack_count,
+                   v.price_ratio_suspect,
                    ROUND(v.price_per_100::numeric, 4) AS price_per_100,
                    ROUND(v.price_per_unit::numeric, 4) AS price_per_unit
               FROM v_current_prices v
@@ -404,7 +437,6 @@ def select_category_candidates(
              WHERE v.category_slug = :category_slug
                AND v.classification_status <> 'NEEDS_REVIEW'
                AND v.size_conflict = FALSE
-               AND v.price_ratio_suspect = FALSE
                AND s.is_tracked = TRUE
                AND c.is_active = TRUE
                AND ({unit_filter})
@@ -413,8 +445,19 @@ def select_category_candidates(
             """
         ),
         params,
-    ).mappings()
-    return [dict(r) for r in rows]
+    ).mappings().all()
+
+    suspect_bcs = sorted({str(r["barcode"]) for r in rows if r["price_ratio_suspect"]})
+    mismatch_bcs = _find_mismatch_suspect_barcodes(db, suspect_bcs)
+
+    out: list[dict[str, object]] = []
+    for r in rows:
+        if str(r["barcode"]) in mismatch_bcs:
+            continue
+        d = dict(r)
+        d.pop("price_ratio_suspect", None)
+        out.append(d)
+    return out
 
 
 @router.get("/products/search", response_model=ProductSearchResponse)
@@ -769,6 +812,10 @@ def compute_system_freshness(
                    COUNT(s.id) FILTER (WHERE s.is_tracked = TRUE) AS tracked_stores_count,
                    COUNT(s.id) FILTER (
                      WHERE s.is_tracked = TRUE
+                       AND s.last_file_published_at IS NULL
+                   ) AS stores_without_data,
+                   COUNT(s.id) FILTER (
+                     WHERE s.is_tracked = TRUE
                        AND s.last_file_published_at > :fresh_cutoff
                    ) AS fresh_stores_count
               FROM chains c
@@ -783,16 +830,20 @@ def compute_system_freshness(
 
     chains_out: list[ChainFreshnessOut] = []
     total_tracked = 0
+    total_without_data = 0
     for r in rows:
         tracked = int(r["tracked_stores_count"] or 0)
+        without_data = int(r["stores_without_data"] or 0)
         fresh = int(r["fresh_stores_count"] or 0)
+        stores_with_data = max(0, tracked - without_data)
         total_tracked += tracked
-        pct = round(100.0 * fresh / tracked, 1) if tracked > 0 else 0.0
+        total_without_data += without_data
+        pct = round(100.0 * fresh / stores_with_data, 1) if stores_with_data > 0 else 0.0
         latest_file_at = r["latest_store_file_at"] or r["last_price_run"]
         last_promo = r["last_promo_run"]
         last_stores = r["last_stores_run"]
 
-        price_stale = _is_chain_stale(latest_file_at, check_ts) or (tracked > 0 and fresh == 0)
+        price_stale = _is_chain_stale(latest_file_at, check_ts) or (stores_with_data > 0 and fresh == 0)
         promo_stale = _is_chain_stale(last_promo, check_ts)
 
         chains_out.append(
@@ -806,6 +857,7 @@ def compute_system_freshness(
                 last_promo_run=last_promo,
                 last_stores_run=last_stores,
                 tracked_stores_count=tracked,
+                stores_without_data=without_data,
                 fresh_stores_count=fresh,
                 fresh_stores_pct=pct,
                 is_stale=price_stale,
@@ -848,7 +900,11 @@ def compute_system_freshness(
             name=sr["name"],
             city=sr["city"],
             last_file_published_at=sr["last_file_published_at"],
-            stale=_is_chain_stale(sr["last_file_published_at"], check_ts),
+            stale=(
+                _is_chain_stale(sr["last_file_published_at"], check_ts)
+                if sr["last_file_published_at"] is not None
+                else False
+            ),
         )
         for sr in store_rows
     ]
@@ -856,6 +912,7 @@ def compute_system_freshness(
     return SystemFreshnessResponse(
         checked_at=check_ts,
         total_tracked_stores=total_tracked,
+        stores_without_data=total_without_data,
         chains=chains_out,
         stores=stores_out,
     )

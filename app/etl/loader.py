@@ -18,6 +18,7 @@ from app.etl.normalize import (
     normalize_store_code,
     parse_filename_published_at,
     resolve_product_canonical,
+    strip_promo_markers,
 )
 from app.etl.parser import (
     load_cbs_localities,
@@ -410,6 +411,7 @@ def ingest_price_full_file(
                 CREATE TEMP TABLE tmp_price_stage (
                   barcode VARCHAR(20) NOT NULL,
                   raw_name VARCHAR(255) NOT NULL,
+                  clean_name VARCHAR(255) NOT NULL,
                   manufacturer VARCHAR(150),
                   search_text TEXT NOT NULL,
                   price NUMERIC(10,2) NOT NULL,
@@ -427,18 +429,20 @@ def ingest_price_full_file(
             with cur.copy(
                 """
                 COPY tmp_price_stage (
-                  barcode, raw_name, manufacturer, search_text, price, price_updated_at,
+                  barcode, raw_name, clean_name, manufacturer, search_text, price, price_updated_at,
                   quantity, unit_qty, unit_of_measure, normalized_amount, normalized_unit,
                   pack_count, size_source
                 ) FROM STDIN
                 """
             ) as copy:
                 for it in parsed.items.values():
-                    stext = normalize_search_text(it.raw_name, it.manufacturer)
+                    cname = (strip_promo_markers(it.raw_name) or it.barcode)[:255]
+                    stext = normalize_search_text(cname, it.manufacturer)
                     copy.write_row(
                         (
                             it.barcode,
                             it.raw_name,
+                            cname,
                             it.manufacturer,
                             stext,
                             it.price,
@@ -467,14 +471,14 @@ def ingest_price_full_file(
                 (effective_chain,),
             )
 
-            # 1. Seed new products
+            # 1. Seed new products (display_name uses promo-stripped clean_name; raw_name stays intact in observations)
             cur.execute(
                 """
                 INSERT INTO products (
                   barcode, display_name, search_text, manufacturer,
                   normalized_amount, normalized_unit, pack_count, size_source, updated_at
                 )
-                SELECT barcode, raw_name, search_text, manufacturer,
+                SELECT barcode, clean_name, search_text, manufacturer,
                        normalized_amount, normalized_unit, pack_count, size_source, %s
                   FROM tmp_price_stage
                 ON CONFLICT (barcode) DO UPDATE
@@ -484,7 +488,7 @@ def ingest_price_full_file(
                 (seen_at,),
             )
 
-            # 2. Upsert per-chain raw observations
+            # 2. Upsert per-chain raw observations (raw_name preserved verbatim)
             cur.execute(
                 """
                 INSERT INTO product_name_observations (
@@ -506,7 +510,7 @@ def ingest_price_full_file(
             cur.execute(
                 """
                 UPDATE products p
-                   SET display_name = s.raw_name,
+                   SET display_name = s.clean_name,
                        search_text = s.search_text,
                        normalized_amount = s.normalized_amount,
                        normalized_unit = s.normalized_unit,

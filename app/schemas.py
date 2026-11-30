@@ -140,6 +140,7 @@ class ChainFreshnessOut(BaseModel):
     last_promo_run: dt.datetime | None = None
     last_stores_run: dt.datetime | None = None
     tracked_stores_count: int
+    stores_without_data: int = 0
     fresh_stores_count: int
     fresh_stores_pct: float
     is_stale: bool
@@ -149,5 +150,6 @@ class ChainFreshnessOut(BaseModel):
 class SystemFreshnessResponse(BaseModel):
     checked_at: dt.datetime
     total_tracked_stores: int
+    stores_without_data: int = 0
     chains: list[ChainFreshnessOut]
     stores: list[StoreFreshnessOut] = Field(default_factory=list)

@@ -63,6 +63,11 @@ _NIQQUD_RE = re.compile(r"[\u0591-\u05C7]")
 _QUOTES_RE = re.compile(r"[\"'׳״`’“”]")
 _SEPARATORS_RE = re.compile(r"[\-–—_,./\\()*+\[\]{}:;!?]+")
 _WS_RE = re.compile(r"\s+")
+_PROMO_MARKER_RE = re.compile(
+    r"(?:\*+\s*מבצע\s*\*+|\*+\s*מבצע(?!\S)|(?<!\S)מבצע\s*\*+|\[מבצע\]|\(מבצע\)|(?<!\S)מבצע\s*[:\-–!]+)"
+)
+_INTERNAL_OR_ISSN_BARCODE_RE = re.compile(r"^(?:729000000\d{4}|977\d*)$")
+SUSPECT_NAME_JACCARD_MIN = 0.35
 
 _DT_FORMATS = (
     "%Y-%m-%dT%H:%M:%S",
@@ -146,20 +151,57 @@ def normalize_barcode(raw_code: str | None, is_weighted_raw: str | None) -> Barc
     return BarcodeResult(None, False, "short_internal_code")
 
 
+def strip_promo_markers(text: str | None) -> str:
+    """Strip leading/inline promo markers such as `*מבצע*` or `מבצע:` while preserving real words."""
+    if not text:
+        return ""
+    cleaned = _PROMO_MARKER_RE.sub(" ", text)
+    cleaned = re.sub(r"^[\s\-–:|*]+", "", cleaned)
+    cleaned = _WS_RE.sub(" ", cleaned).strip()
+    return cleaned if cleaned else text.strip()
+
+
 def normalize_search_text(
     name: str | None,
     manufacturer: str | None = None,
     brand: str | None = None,
     category_he: str | None = None,
 ) -> str:
-    """Apply SPEC v2.3 Section 6 text normalization."""
-    parts = [p for p in (name, manufacturer, brand, category_he) if p]
+    """Apply SPEC v2.3 Section 6 text normalization (after stripping promo markers from name)."""
+    clean_name = strip_promo_markers(name) if name else None
+    parts = [p for p in (clean_name, manufacturer, brand, category_he) if p]
     combined = " ".join(parts)
     combined = _NIQQUD_RE.sub("", combined)
     combined = _QUOTES_RE.sub("", combined)
     combined = _SEPARATORS_RE.sub(" ", combined)
     combined = combined.lower()
     return _WS_RE.sub(" ", combined).strip()
+
+
+def cross_chain_token_jaccard(raw_names: list[str]) -> float:
+    """Return mean pairwise normalized token Jaccard across per-chain raw product names."""
+    token_sets = [
+        set(normalize_search_text(n).split())
+        for n in raw_names
+        if n and normalize_search_text(n)
+    ]
+    if len(token_sets) < 2:
+        return 1.0
+    scores: list[float] = []
+    for i in range(len(token_sets)):
+        for j in range(i + 1, len(token_sets)):
+            union = token_sets[i] | token_sets[j]
+            scores.append((len(token_sets[i] & token_sets[j]) / len(union)) if union else 0.0)
+    return sum(scores) / len(scores)
+
+
+def is_suspect_price_mismatch(barcode: str, raw_names: list[str]) -> bool:
+    """For a product with `price_ratio_suspect=True` (ratio > 2.5), return True only when it
+    also looks like a barcode/pack mismatch (`^729000000\\d{4}$`, `^977`, or token Jaccard < 0.35)."""
+    bc = barcode.strip()
+    if _INTERNAL_OR_ISSN_BARCODE_RE.match(bc):
+        return True
+    return cross_chain_token_jaccard(raw_names) < SUSPECT_NAME_JACCARD_MIN
 
 
 def _unit_token_to_base(token: str) -> tuple[str, Decimal] | None:
@@ -309,7 +351,11 @@ def resolve_product_canonical(
     # 1. Canonical display_name: prefer non-truncating chains (SPEC v2.3), majority vote, longest string, lexical tie-break
     non_trunc = [o for o in observations if str(o["chain_id"]) in NON_TRUNCATING_CHAIN_IDS and o.get("raw_name")]
     pool = non_trunc if non_trunc else [o for o in observations if o.get("raw_name")]
-    name_counts = collections.Counter(str(o["raw_name"]).strip() for o in pool if str(o["raw_name"]).strip())
+    name_counts = collections.Counter(
+        strip_promo_markers(str(o["raw_name"]))
+        for o in pool
+        if strip_promo_markers(str(o["raw_name"]))
+    )
     if name_counts:
         display_name = max(name_counts.items(), key=lambda kv: (kv[1], len(kv[0]), kv[0]))[0]
     else:
