@@ -19,9 +19,10 @@ A Mobile-First Hebrew (RTL) web application for comparing grocery prices across 
    ```bash
    docker compose up -d --build
    ```
-3. Run an immediate daily ingestion (`Stores` + `PriceFull` + `PromoFull` across all 60 tracked v1 stores):
+3. Run an immediate daily ingestion (`Stores` + `PriceFull` + `PromoFull` across all 60 tracked v1 stores) and pre-cache local product images:
    ```bash
    docker compose exec api python -m app.etl.cli run-daily --with-stores
+   docker compose exec api python -m app.etl.cli cache-images --min-chains 3
    ```
 4. Open:
    - **Web UI (Hebrew RTL):** `http://localhost:5173`

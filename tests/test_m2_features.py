@@ -212,9 +212,12 @@ def test_m2_promofull_badges_subchain_fallback_and_stale_api(
     assert f_by_cid["7290027600007"]["is_stale"] is False
 
 
-def test_product_image_resolve_and_db_caching(
+def test_product_image_local_disk_cache_and_lazy_fetch(
     isolated_test_db: str, tmp_path: Path, monkeypatch  # noqa: F811, ANN001
 ) -> None:
+    from app.config import get_settings
+    from app.etl.images import JPEG_MAGIC, local_image_disk_path
+
     dsn = isolated_test_db
     pf = tmp_path / "PriceFull7290058140886-001-050-20261130-120000.xml"
     pf.write_text(
@@ -236,32 +239,52 @@ def test_product_image_resolve_and_db_caching(
         )
         assert ingest_price_full_file(conn, pf, cid).status == "SUCCESS"
 
-    calls: list[str] = []
+    # Point settings.raw_dir to isolated tmp_path so tests never touch real raw/_images
+    fake_raw_dir = tmp_path / "raw_test"
+    monkeypatch.setattr(get_settings(), "raw_dir", fake_raw_dir)
 
-    def _fake_fetch(_client, bc: str) -> tuple[str | None, bool]:  # noqa: ANN001
-        calls.append(bc)
+    fake_jpeg = JPEG_MAGIC + (b"\x00" * 600)
+    external_calls: list[str] = []
+
+    def _fake_download(_client, bc: str) -> tuple[bytes | None, bool]:  # noqa: ANN001
+        external_calls.append(bc)
         if bc == "7290000042442":
-            return "https://img.rami-levy.co.il/product/7290000042442/large.jpg", True
-        return None, True  # 404 cached as checked with image_url=None
+            return fake_jpeg, True
+        return None, True  # Definitively missing -> cached as NULL
 
-    monkeypatch.setattr("app.api.v1.fetch_off_image_url", _fake_fetch)
+    monkeypatch.setattr("app.etl.images.download_packshot_bytes", _fake_download)
 
     client = TestClient(app)
-    r1 = client.post("/api/v1/products/images/resolve", json={"barcodes": ["7290000042442", "7290000060217"]})
-    assert r1.status_code == 200
-    assert r1.json()["images"]["7290000042442"] is not None
-    assert r1.json()["images"]["7290000060217"] is None
-    assert sorted(calls) == ["7290000042442", "7290000060217"]
 
-    # Second call uses DB cache (image_checked_at IS NOT NULL) -> zero external HTTP calls!
-    calls.clear()
-    r2 = client.post("/api/v1/products/images/resolve", json={"barcodes": ["7290000042442", "7290000060217"]})
-    assert r2.status_code == 200
-    assert calls == []
+    # 1. First GET /products/7290000042442/image downloads once, saves to local disk, and serves JPEG
+    r_img1 = client.get("/api/v1/products/7290000042442/image")
+    assert r_img1.status_code == 200
+    assert r_img1.headers["content-type"] == "image/jpeg"
+    assert r_img1.content == fake_jpeg
+    assert external_calls == ["7290000042442"]
+    saved_file = local_image_disk_path(fake_raw_dir, "7290000042442")
+    assert saved_file.is_file()
 
-    # Search endpoint immediately includes cached image_url and image_checked=True
+    # 2. Second GET serves directly from local disk -> ZERO external calls!
+    external_calls.clear()
+    r_img2 = client.get("/api/v1/products/7290000042442/image")
+    assert r_img2.status_code == 200
+    assert r_img2.content == fake_jpeg
+    assert external_calls == []
+
+    # 3. Missing image returns 404 once, records negative cache in DB, and 2nd request makes 0 external calls
+    r_miss1 = client.get("/api/v1/products/7290000060217/image")
+    assert r_miss1.status_code == 404
+    assert external_calls == ["7290000060217"]
+
+    external_calls.clear()
+    r_miss2 = client.get("/api/v1/products/7290000060217/image")
+    assert r_miss2.status_code == 404
+    assert external_calls == []
+
+    # 4. Search endpoint exposes local image_url and image_checked=True
     r_search = client.get("/api/v1/products/search?q=חלב&lat=32.0158&lng=34.7874&radius_km=5")
     assert r_search.status_code == 200
     milk = next(p for p in r_search.json()["products"] if p["barcode"] == "7290000042442")
     assert milk["image_checked"] is True
-    assert milk["image_url"].startswith("https://img.rami-levy.co.il/")
+    assert milk["image_url"] == "/api/v1/products/7290000042442/image"

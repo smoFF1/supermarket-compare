@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useState } from "react";
 
 interface ProductThumbnailProps {
   barcode: string;
   imageUrl: string | null | undefined;
+  imageChecked?: boolean;
   displayName: string;
   categorySlug?: string | null;
   onZoom?: (src: string, title: string, barcode: string) => void;
@@ -243,48 +244,40 @@ const ICON_STYLES: Record<IconKind, { box: string; label: string; svg: React.Rea
 export default function ProductThumbnail({
   barcode,
   imageUrl,
+  imageChecked,
   displayName,
   categorySlug,
   onZoom,
 }: ProductThumbnailProps) {
-  // Deterministic studio packshot waterfall (Option B) -> falls back to Category SVG Icon (Option C)
-  const candidates = useMemo(() => {
-    const list: string[] = [];
-    if (imageUrl && !imageUrl.includes("openfoodfacts.org")) {
-      list.push(imageUrl);
-    }
-    if (/^\d{8,13}$/.test(barcode)) {
-      const rl = `https://img.rami-levy.co.il/product/${barcode}/large.jpg`;
-      const pz = `https://m.pricez.co.il/ProductPictures/${barcode}.jpg`;
-      if (!list.includes(rl)) list.push(rl);
-      if (!list.includes(pz)) list.push(pz);
-    }
-    return list;
-  }, [barcode, imageUrl]);
-
-  const [candidateIdx, setCandidateIdx] = useState(0);
+  const [imgFailed, setImgFailed] = useState(false);
 
   useEffect(() => {
-    setCandidateIdx(0);
-  }, [candidates]);
+    setImgFailed(false);
+  }, [barcode, imageUrl]);
 
-  const activeSrc = candidateIdx < candidates.length ? candidates[candidateIdx] : null;
+  // Known negative cache in DB -> skip <img> and show Category SVG Icon immediately
+  const knownMissing = Boolean(imageChecked && !imageUrl);
+  const localSrc =
+    !knownMissing && /^\d{8,13}$/.test(barcode)
+      ? imageUrl && imageUrl.startsWith("/api/")
+        ? imageUrl
+        : `/api/v1/products/${barcode}/image`
+      : null;
 
-  if (activeSrc) {
+  if (localSrc && !imgFailed) {
     return (
       <button
         type="button"
-        onClick={() => onZoom?.(activeSrc, displayName, barcode)}
+        onClick={() => onZoom?.(localSrc, displayName, barcode)}
         title="לחצו להגדלת תמונת המוצר"
         aria-label={`הגדלת תמונה עבור ${displayName}`}
         className="group relative w-24 h-24 sm:w-28 sm:h-28 rounded-2xl border border-slate-200 bg-white overflow-hidden shrink-0 flex items-center justify-center p-2 shadow-sm hover:border-blue-400 transition cursor-zoom-in"
       >
         <img
-          src={activeSrc}
+          src={localSrc}
           alt={displayName}
           loading="lazy"
-          referrerPolicy="no-referrer"
-          onError={() => setCandidateIdx((prev) => prev + 1)}
+          onError={() => setImgFailed(true)}
           className="w-full h-full object-contain group-hover:scale-105 transition-transform duration-150"
         />
       </button>

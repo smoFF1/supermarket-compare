@@ -8,12 +8,20 @@ import time
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import FileResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.db import get_db
-from app.etl.images import PACKSHOT_USER_AGENT, fetch_off_image_url
+from app.etl.images import (
+    PACKSHOT_USER_AGENT,
+    detect_image_media_type,
+    ensure_local_image_file,
+    fetch_off_image_url,
+    local_image_disk_path,
+    local_image_rel_url,
+)
 from app.etl.normalize import ISRAEL_TZ, normalize_search_text
 from app.schemas import (
     CategoryOut,
@@ -429,11 +437,14 @@ def resolve_product_images_endpoint(
 
     if unchecked:
         now_utc = dt.datetime.now(dt.timezone.utc)
+        raw_dir = get_settings().raw_dir
         with httpx.Client(headers={"User-Agent": PACKSHOT_USER_AGENT}, timeout=8.0, follow_redirects=True) as client:
             for idx, bc in enumerate(unchecked):
                 if idx > 0:
                     time.sleep(0.04)
                 img_url, mark_checked = fetch_off_image_url(client, bc)
+                if img_url and img_url.startswith("/api/v1/products/"):
+                    ensure_local_image_file(raw_dir, bc, client=client)
                 images_out[bc] = img_url
                 if mark_checked:
                     db.execute(
@@ -450,6 +461,59 @@ def resolve_product_images_endpoint(
         db.commit()
 
     return ResolveImagesResponse(images=images_out)
+
+
+@router.get("/products/{barcode}/image")
+def get_product_image(barcode: str, db: Session = Depends(get_db)) -> FileResponse:
+    """Serve product packshot from local disk cache, or fetch-once on miss and persist forever."""
+    bc = barcode.strip()
+    if not bc or not bc.isdigit():
+        raise HTTPException(status_code=404, detail="תמונה לא נמצאה")
+
+    raw_dir = get_settings().raw_dir
+    disk_path = local_image_disk_path(raw_dir, bc)
+
+    if disk_path.is_file() and disk_path.stat().st_size >= 400:
+        with disk_path.open("rb") as fh:
+            head = fh.read(12)
+        return FileResponse(
+            disk_path,
+            media_type=detect_image_media_type(head),
+            headers={"Cache-Control": "public, max-age=604800, immutable"},
+        )
+
+    row = db.execute(
+        text("SELECT image_url, image_checked_at FROM products WHERE barcode = :bc;"),
+        {"bc": bc},
+    ).mappings().first()
+    if row is not None and row["image_checked_at"] is not None and not row["image_url"]:
+        raise HTTPException(status_code=404, detail="אין תמונה למוצר")
+
+    saved_path, mark_checked = ensure_local_image_file(raw_dir, bc)
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    if saved_path is not None:
+        if row is not None:
+            db.execute(
+                text("UPDATE products SET image_url = :u, image_checked_at = :ts WHERE barcode = :bc;"),
+                {"u": local_image_rel_url(bc), "ts": now_utc, "bc": bc},
+            )
+            db.commit()
+        with saved_path.open("rb") as fh:
+            head = fh.read(12)
+        return FileResponse(
+            saved_path,
+            media_type=detect_image_media_type(head),
+            headers={"Cache-Control": "public, max-age=604800, immutable"},
+        )
+
+    if mark_checked and row is not None:
+        db.execute(
+            text("UPDATE products SET image_url = NULL, image_checked_at = :ts WHERE barcode = :bc;"),
+            {"ts": now_utc, "bc": bc},
+        )
+        db.commit()
+
+    raise HTTPException(status_code=404, detail="אין תמונה למוצר")
 
 
 @router.get("/products/{barcode}/prices", response_model=ProductPricesResponse)

@@ -432,6 +432,7 @@ export default function App() {
                 <ProductThumbnail
                   barcode={prod.barcode}
                   imageUrl={prod.image_url}
+                  imageChecked={prod.image_checked}
                   displayName={prod.display_name}
                   categorySlug={prod.category_slug}
                   onZoom={(src, title, barcode) => setZoomImage({ src, title, barcode })}
@@ -605,7 +606,6 @@ export default function App() {
               <img
                 src={zoomImage.src}
                 alt={zoomImage.title}
-                referrerPolicy="no-referrer"
                 className="w-full h-full object-contain"
               />
             </div>

@@ -12,7 +12,7 @@ import sys
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-from app.etl.cli import run_daily_pipeline, run_sync_stores
+from app.etl.cli import run_cache_images, run_daily_pipeline, run_sync_stores
 from app.etl.normalize import ISRAEL_TZ
 
 logging.basicConfig(
@@ -34,6 +34,8 @@ def job_daily_prices_and_promos() -> None:
     outcomes = run_daily_pipeline()
     ok = sum(1 for o in outcomes if o.get("status") in ("SUCCESS", "SKIPPED_DUPLICATE"))
     logger.info("Daily sync finished: %d/%d succeeded", ok, len(outcomes))
+    img_stats = run_cache_images(min_chains=3, limit=300)
+    logger.info("Daily new core product image cache finished: %s", img_stats)
 
 
 def create_scheduler() -> BlockingScheduler:

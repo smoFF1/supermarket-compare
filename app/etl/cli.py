@@ -18,7 +18,7 @@ from app.etl.downloader import (
     PROMO_FULL_NAME_RE,
     IlSupermarketDownloader,
 )
-from app.etl.images import resolve_product_images
+from app.etl.images import cache_product_images_to_disk
 from app.etl.loader import (
     ensure_active_v1_chains,
     ensure_chain,
@@ -233,6 +233,35 @@ def run_chain_pipeline(
     return results
 
 
+def run_cache_images(min_chains: int = 3, limit: int | None = None) -> dict[str, int]:
+    """Download and cache studio packshots locally under <raw_dir>/_images/ for popular multi-chain products."""
+    settings = get_settings()
+    with get_psycopg_conn() as conn:
+        with conn.cursor() as cur:
+            sql = """
+                WITH bc_chains AS (
+                  SELECT sp.barcode, COUNT(DISTINCT s.chain_id) AS n_chains
+                    FROM store_prices sp
+                    JOIN stores s ON s.id = sp.store_id
+                   WHERE s.is_tracked = TRUE
+                   GROUP BY sp.barcode
+                )
+                SELECT p.barcode
+                  FROM products p
+                  JOIN bc_chains b ON b.barcode = p.barcode
+                 WHERE p.image_checked_at IS NULL
+                   AND b.n_chains >= %s
+                 ORDER BY b.n_chains DESC, p.barcode ASC
+            """
+            params: list[object] = [min_chains]
+            if limit is not None and limit > 0:
+                sql += " LIMIT %s"
+                params.append(limit)
+            cur.execute(sql, params)
+            target_bcs = [str(r[0]) for r in cur.fetchall()]
+        return cache_product_images_to_disk(conn, settings.raw_dir, target_bcs)
+
+
 def run_daily_pipeline(
     chains: tuple[str, ...] = V1_ACTIVE_CHAINS,
     skip_download: bool = False,
@@ -290,43 +319,19 @@ def main(argv: list[str] | None = None) -> int:
     p_daily.add_argument("--with-stores", action="store_true", help="Also refresh Stores XML before daily run")
 
     p_img = sub.add_parser(
-        "sync-images",
-        help="Resolve Open Food Facts thumbnails for unchecked popular products",
+        "cache-images",
+        help="Download and cache product packshots onto local disk (<raw_dir>/_images/)",
     )
-    p_img.add_argument("--limit", type=int, default=120)
+    p_img.add_argument("--min-chains", type=int, default=3, choices=[1, 2, 3])
+    p_img.add_argument("--limit", type=int, default=None)
 
     p_is = sub.add_parser("inspect-item-status", help="Inspect <ItemStatus> value counts across samples/")
     p_is.add_argument("--samples-dir", default="samples")
 
     args = ap.parse_args(argv)
-    if args.cmd == "sync-images":
-        with get_psycopg_conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT p.barcode
-                      FROM products p
-                     WHERE p.image_checked_at IS NULL
-                     ORDER BY (
-                       SELECT COUNT(DISTINCT s.chain_id)
-                         FROM store_prices sp
-                         JOIN stores s ON s.id = sp.store_id
-                        WHERE sp.barcode = p.barcode AND s.is_tracked = TRUE
-                     ) DESC, p.barcode ASC
-                     LIMIT %s;
-                    """,
-                    (args.limit,),
-                )
-                target_bcs = [str(r[0]) for r in cur.fetchall()]
-            resolved = resolve_product_images(conn, target_bcs)
-            found_cnt = sum(1 for v in resolved.values() if v)
-            print(
-                json.dumps(
-                    {"checked": len(target_bcs), "found_images": found_cnt},
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
+    if args.cmd == "cache-images":
+        stats = run_cache_images(min_chains=args.min_chains, limit=args.limit)
+        print(json.dumps(stats, ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "run-chain":
         outcomes = run_chain_pipeline(args.chain, skip_download=args.skip_download)
