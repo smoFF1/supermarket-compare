@@ -1,0 +1,430 @@
+from __future__ import annotations
+
+import csv
+import datetime as dt
+from decimal import Decimal
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from app.config import get_settings
+from app.db import get_db
+from app.etl.normalize import ISRAEL_TZ, normalize_search_text
+from app.schemas import (
+    CategoryOut,
+    ChainFreshnessOut,
+    CityCentroidOut,
+    NearbyStoreOut,
+    ProductPricesResponse,
+    ProductSearchItemOut,
+    ProductSearchResponse,
+    StorePriceOfferOut,
+    SystemFreshnessResponse,
+)
+
+router = APIRouter(prefix="/api/v1", tags=["v1"])
+
+
+def _is_chain_stale(last_ok: dt.datetime | None, now_utc: dt.datetime) -> bool:
+    if last_ok is None:
+        return True
+    now_il = now_utc.astimezone(ISRAEL_TZ)
+    # SPEC Section 10: >72h across Shabbat/Sunday morning, >48h on weekdays
+    threshold_hours = 72.0 if now_il.weekday() in (5, 6) else 48.0
+    return (now_utc - last_ok).total_seconds() > threshold_hours * 3600.0
+
+
+@router.get("/cities", response_model=list[CityCentroidOut])
+def list_cities() -> list[CityCentroidOut]:
+    csv_path = get_settings().data_dir / "city_centroids.csv"
+    if not csv_path.exists():
+        return []
+    out: list[CityCentroidOut] = []
+    with csv_path.open("r", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            out.append(
+                CityCentroidOut(
+                    city_he=row["city_he"].strip(),
+                    lat=float(row["lat"]),
+                    lng=float(row["lng"]),
+                )
+            )
+    return out
+
+
+@router.get("/stores/nearby", response_model=list[NearbyStoreOut])
+def get_nearby_stores(
+    lat: float = Query(..., ge=-90.0, le=90.0),
+    lng: float = Query(..., ge=-180.0, le=180.0),
+    radius_km: float = Query(5.0, ge=0.5, le=50.0),
+    db: Session = Depends(get_db),
+) -> list[NearbyStoreOut]:
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    rows = db.execute(
+        text(
+            """
+            SELECT s.id AS store_id,
+                   s.chain_id,
+                   c.name_he AS chain_name_he,
+                   s.sub_chain_id,
+                   s.store_code,
+                   s.name,
+                   s.address_raw,
+                   s.city,
+                   ROUND((ST_Distance(
+                     s.location,
+                     ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography
+                   ) / 1000.0)::numeric, 2) AS distance_km,
+                   s.last_synced_at
+              FROM stores s
+              JOIN chains c ON c.chain_id = s.chain_id
+             WHERE s.is_tracked = TRUE
+               AND s.location IS NOT NULL
+               AND ST_DWithin(
+                     s.location,
+                     ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography,
+                     :radius_m
+                   )
+             ORDER BY distance_km ASC, s.id ASC
+             LIMIT 60;
+            """
+        ),
+        {"lat": lat, "lng": lng, "radius_m": radius_km * 1000.0},
+    ).mappings()
+
+    result: list[NearbyStoreOut] = []
+    for r in rows:
+        synced = r["last_synced_at"]
+        result.append(
+            NearbyStoreOut(
+                store_id=r["store_id"],
+                chain_id=r["chain_id"],
+                chain_name_he=r["chain_name_he"],
+                sub_chain_id=r["sub_chain_id"],
+                store_code=r["store_code"],
+                name=r["name"],
+                address_raw=r["address_raw"],
+                city=r["city"],
+                distance_km=float(r["distance_km"]) if r["distance_km"] is not None else None,
+                last_synced_at=synced,
+                stale=_is_chain_stale(synced, now_utc),
+            )
+        )
+    return result
+
+
+@router.get("/categories", response_model=list[CategoryOut])
+def list_categories(db: Session = Depends(get_db)) -> list[CategoryOut]:
+    rows = db.execute(
+        text("SELECT slug, parent_slug, name_he, default_unit FROM categories ORDER BY name_he ASC;")
+    ).mappings()
+    return [CategoryOut(**dict(r)) for r in rows]
+
+
+def _fetch_prices_for_barcodes(
+    db: Session,
+    barcodes: list[str],
+    lat: float | None,
+    lng: float | None,
+    radius_km: float | None,
+) -> dict[str, list[StorePriceOfferOut]]:
+    if not barcodes:
+        return {}
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    has_geo = lat is not None and lng is not None
+    radius_m = (radius_km or 5.0) * 1000.0
+
+    sql = """
+        SELECT v.barcode,
+               s.id AS store_id,
+               s.chain_id,
+               c.name_he AS chain_name_he,
+               s.store_code,
+               s.name AS store_name,
+               s.address_raw,
+               s.city,
+               CASE WHEN :has_geo AND s.location IS NOT NULL THEN
+                 ROUND((ST_Distance(
+                   s.location,
+                   ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography
+                 ) / 1000.0)::numeric, 2)
+               ELSE NULL END AS distance_km,
+               v.price,
+               ROUND(v.price_per_100::numeric, 2) AS price_per_100,
+               ROUND(v.price_per_unit::numeric, 2) AS price_per_unit,
+               v.last_seen_at,
+               EXISTS (
+                 SELECT 1 FROM store_promo_flags pf
+                  WHERE pf.store_id = s.id AND pf.barcode = v.barcode
+                    AND pf.club_id = '0'
+                    AND (pf.ends_at IS NULL OR pf.ends_at > NOW())
+               ) AS has_promo,
+               EXISTS (
+                 SELECT 1 FROM store_promo_flags pf
+                  WHERE pf.store_id = s.id AND pf.barcode = v.barcode
+                    AND pf.club_id <> '0'
+                    AND (pf.ends_at IS NULL OR pf.ends_at > NOW())
+               ) AS has_club_promo,
+               (
+                 SELECT pf.description FROM store_promo_flags pf
+                  WHERE pf.store_id = s.id AND pf.barcode = v.barcode
+                    AND (pf.ends_at IS NULL OR pf.ends_at > NOW())
+                  ORDER BY CASE WHEN pf.club_id = '0' THEN 0 ELSE 1 END, pf.last_seen_at DESC
+                  LIMIT 1
+               ) AS promo_description
+          FROM v_current_prices v
+          JOIN stores s ON s.id = v.store_id
+          JOIN chains c ON c.chain_id = s.chain_id
+         WHERE v.barcode = ANY(:barcodes)
+           AND s.is_tracked = TRUE
+           AND (
+             NOT :has_geo
+             OR (
+               s.location IS NOT NULL
+               AND ST_DWithin(
+                     s.location,
+                     ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography,
+                     :radius_m
+                   )
+             )
+           )
+         ORDER BY v.price ASC, distance_km ASC NULLS LAST, s.id ASC;
+    """
+    rows = db.execute(
+        text(sql),
+        {
+            "barcodes": barcodes,
+            "has_geo": has_geo,
+            "lat": lat if has_geo else 0.0,
+            "lng": lng if has_geo else 0.0,
+            "radius_m": radius_m,
+        },
+    ).mappings()
+
+    by_bc: dict[str, list[StorePriceOfferOut]] = {}
+    for r in rows:
+        seen = r["last_seen_at"]
+        offer = StorePriceOfferOut(
+            store_id=r["store_id"],
+            chain_id=r["chain_id"],
+            chain_name_he=r["chain_name_he"],
+            store_code=r["store_code"],
+            store_name=r["store_name"],
+            address_raw=r["address_raw"],
+            city=r["city"],
+            distance_km=float(r["distance_km"]) if r["distance_km"] is not None else None,
+            price=Decimal(str(r["price"])),
+            price_per_100=Decimal(str(r["price_per_100"])) if r["price_per_100"] is not None else None,
+            price_per_unit=Decimal(str(r["price_per_unit"])) if r["price_per_unit"] is not None else None,
+            last_seen_at=seen,
+            has_promo=bool(r["has_promo"]),
+            has_club_promo=bool(r["has_club_promo"]),
+            promo_description=r["promo_description"],
+            stale=_is_chain_stale(seen, now_utc),
+        )
+        by_bc.setdefault(r["barcode"], []).append(offer)
+    return by_bc
+
+
+@router.get("/products/search", response_model=ProductSearchResponse)
+def search_products(
+    q: str = Query(..., min_length=1, max_length=120),
+    limit: int = Query(30, ge=1, le=100),
+    lat: float | None = Query(None, ge=-90.0, le=90.0),
+    lng: float | None = Query(None, ge=-180.0, le=180.0),
+    radius_km: float = Query(5.0, ge=0.5, le=50.0),
+    db: Session = Depends(get_db),
+) -> ProductSearchResponse:
+    norm_q = normalize_search_text(q)
+    if not norm_q:
+        return ProductSearchResponse(query=q, normalized_query="", matching_categories=[], products=[])
+
+    cat_rows = db.execute(
+        text(
+            """
+            SELECT slug, parent_slug, name_he, default_unit
+              FROM categories
+             WHERE name_he ILIKE :like_q OR similarity(name_he, :norm_q) >= 0.3
+             ORDER BY similarity(name_he, :norm_q) DESC
+             LIMIT 5;
+            """
+        ),
+        {"norm_q": norm_q, "like_q": f"%{norm_q}%"},
+    ).mappings()
+    matching_cats = [CategoryOut(**dict(r)) for r in cat_rows]
+
+    # Combine GIN-indexed substring match with pg_trgm similarity() ordering (SPEC Section 6)
+    prod_rows = db.execute(
+        text(
+            """
+            SELECT p.barcode,
+                   p.display_name,
+                   p.manufacturer,
+                   p.brand,
+                   p.category_slug,
+                   p.normalized_amount,
+                   p.normalized_unit,
+                   p.pack_count,
+                   p.size_conflict,
+                   similarity(p.search_text, :norm_q) AS sim_score,
+                   (
+                     CASE
+                       WHEN p.barcode = :raw_q THEN 3.0
+                       WHEN p.search_text = :norm_q THEN 2.0
+                       WHEN p.search_text LIKE :prefix_q THEN 0.75
+                       WHEN p.search_text LIKE :word_q THEN 0.55
+                       WHEN p.search_text LIKE :like_q THEN 0.35
+                       ELSE 0.0
+                     END
+                     + similarity(p.search_text, :norm_q)
+                   ) AS rank_score
+              FROM products p
+             WHERE (
+               p.search_text LIKE :like_q
+               OR p.search_text % :norm_q
+               OR p.barcode = :raw_q
+             )
+               AND EXISTS (
+                 SELECT 1 FROM v_current_prices v
+                 JOIN stores s ON s.id = v.store_id
+                 WHERE v.barcode = p.barcode AND s.is_tracked = TRUE
+               )
+             ORDER BY rank_score DESC, p.barcode ASC
+             LIMIT :limit;
+            """
+        ),
+        {
+            "norm_q": norm_q,
+            "raw_q": q.strip(),
+            "like_q": f"%{norm_q}%",
+            "prefix_q": f"{norm_q}%",
+            "word_q": f"% {norm_q}%",
+            "limit": limit,
+        },
+    ).mappings().all()
+
+    barcodes = [r["barcode"] for r in prod_rows]
+    prices_map = _fetch_prices_for_barcodes(db, barcodes, lat=lat, lng=lng, radius_km=radius_km)
+
+    items_out: list[ProductSearchItemOut] = []
+    for r in prod_rows:
+        offers = prices_map.get(r["barcode"], [])
+        prices_vals = [o.price for o in offers]
+        items_out.append(
+            ProductSearchItemOut(
+                barcode=r["barcode"],
+                display_name=r["display_name"],
+                manufacturer=r["manufacturer"],
+                brand=r["brand"],
+                category_slug=r["category_slug"],
+                normalized_amount=r["normalized_amount"],
+                normalized_unit=r["normalized_unit"],
+                pack_count=r["pack_count"],
+                size_conflict=bool(r["size_conflict"]),
+                similarity_score=round(float(r["sim_score"] or 0.0), 4),
+                min_price=min(prices_vals) if prices_vals else None,
+                max_price=max(prices_vals) if prices_vals else None,
+                store_prices=offers,
+            )
+        )
+
+    return ProductSearchResponse(
+        query=q,
+        normalized_query=norm_q,
+        matching_categories=matching_cats,
+        products=items_out,
+    )
+
+
+@router.get("/products/{barcode}/prices", response_model=ProductPricesResponse)
+def get_product_prices(
+    barcode: str,
+    lat: float | None = Query(None, ge=-90.0, le=90.0),
+    lng: float | None = Query(None, ge=-180.0, le=180.0),
+    radius_km: float = Query(5.0, ge=0.5, le=50.0),
+    db: Session = Depends(get_db),
+) -> ProductPricesResponse:
+    prod = db.execute(
+        text(
+            """
+            SELECT barcode, display_name, manufacturer, normalized_amount, normalized_unit, pack_count
+              FROM products
+             WHERE barcode = :bc;
+            """
+        ),
+        {"bc": barcode.strip()},
+    ).mappings().first()
+    if prod is None:
+        raise HTTPException(status_code=404, detail="המוצר לא נמצא")
+
+    offers = _fetch_prices_for_barcodes(
+        db, [prod["barcode"]], lat=lat, lng=lng, radius_km=radius_km
+    ).get(prod["barcode"], [])
+    return ProductPricesResponse(
+        barcode=prod["barcode"],
+        display_name=prod["display_name"],
+        manufacturer=prod["manufacturer"],
+        normalized_amount=prod["normalized_amount"],
+        normalized_unit=prod["normalized_unit"],
+        pack_count=prod["pack_count"],
+        prices=offers,
+    )
+
+
+@router.get("/system/freshness", response_model=SystemFreshnessResponse)
+def get_system_freshness(db: Session = Depends(get_db)) -> SystemFreshnessResponse:
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    rows = db.execute(
+        text(
+            """
+            SELECT c.chain_id,
+                   c.name_he,
+                   c.scraper_key,
+                   c.publish_cadence_hours,
+                   (
+                     SELECT MAX(f.processed_at)
+                       FROM ingestion_files f
+                      WHERE f.chain_id = c.chain_id AND f.status = 'SUCCESS'
+                   ) AS last_successful_run,
+                   COUNT(s.id) FILTER (WHERE s.is_tracked = TRUE) AS tracked_stores_count,
+                   COUNT(s.id) FILTER (
+                     WHERE s.is_tracked = TRUE
+                       AND s.last_synced_at > NOW() - INTERVAL '48 hours'
+                   ) AS fresh_stores_count
+              FROM chains c
+              LEFT JOIN stores s ON s.chain_id = c.chain_id
+             WHERE c.is_active = TRUE
+             GROUP BY c.chain_id, c.name_he, c.scraper_key, c.publish_cadence_hours
+             ORDER BY c.chain_id ASC;
+            """
+        )
+    ).mappings()
+
+    chains_out: list[ChainFreshnessOut] = []
+    total_tracked = 0
+    for r in rows:
+        tracked = int(r["tracked_stores_count"] or 0)
+        fresh = int(r["fresh_stores_count"] or 0)
+        total_tracked += tracked
+        pct = round(100.0 * fresh / tracked, 1) if tracked > 0 else 0.0
+        last_ok = r["last_successful_run"]
+        chains_out.append(
+            ChainFreshnessOut(
+                chain_id=r["chain_id"],
+                name_he=r["name_he"],
+                scraper_key=r["scraper_key"],
+                publish_cadence_hours=r["publish_cadence_hours"],
+                last_successful_run=last_ok,
+                tracked_stores_count=tracked,
+                fresh_stores_count=fresh,
+                fresh_stores_pct=pct,
+                is_stale=_is_chain_stale(last_ok, now_utc),
+            )
+        )
+
+    return SystemFreshnessResponse(
+        checked_at=now_utc,
+        total_tracked_stores=total_tracked,
+        chains=chains_out,
+    )

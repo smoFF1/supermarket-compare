@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="windows-1255"?>
+<Root><ChainID>7290058140886</ChainID><SubChainID>001</SubChainID><StoreID>718</StoreID>
+<Items>
+  <Item><PriceUpdateTime>2026-11-27T08:00:00</PriceUpdateTime><ItemCode>7290000042442</ItemCode><ItemName>חלב תנובה 3% קרטון 1 ליטר</ItemName><bIsWeighted>0</bIsWeighted><UnitQty>לא ידוע</UnitQty><Quantity>1.00</Quantity><UnitOfMeasure>ליטר</UnitOfMeasure><ItemPrice>7.10</ItemPrice><BrokenUnclosedTag>oops</Item>
+  <Item><ItemCode>14</ItemCode><ItemName>פנימי קצר</ItemName><bIsWeighted>0</bIsWeighted><ItemPrice>5.00</ItemPrice></Item>
+  <Item><ItemCode>7290000066318</ItemCode><ItemName>פריט מחיר אפס</ItemName><bIsWeighted>0</bIsWeighted><ItemPrice>0.00</ItemPrice></Item>
+</Items></Root>

@@ -1,0 +1,103 @@
+from __future__ import annotations
+
+import datetime as dt
+from decimal import Decimal
+
+from pydantic import BaseModel, Field
+
+
+class CityCentroidOut(BaseModel):
+    city_he: str
+    lat: float
+    lng: float
+
+
+class NearbyStoreOut(BaseModel):
+    store_id: int
+    chain_id: str
+    chain_name_he: str
+    sub_chain_id: str
+    store_code: str
+    name: str
+    address_raw: str | None = None
+    city: str | None = None
+    distance_km: float | None = None
+    last_synced_at: dt.datetime | None = None
+    stale: bool = False
+
+
+class CategoryOut(BaseModel):
+    slug: str
+    parent_slug: str | None = None
+    name_he: str
+    default_unit: str
+
+
+class StorePriceOfferOut(BaseModel):
+    store_id: int
+    chain_id: str
+    chain_name_he: str
+    store_code: str
+    store_name: str
+    address_raw: str | None = None
+    city: str | None = None
+    distance_km: float | None = None
+    price: Decimal
+    price_per_100: Decimal | None = None
+    price_per_unit: Decimal | None = None
+    last_seen_at: dt.datetime
+    has_promo: bool = False
+    has_club_promo: bool = False
+    promo_description: str | None = None
+    stale: bool = False
+
+
+class ProductSearchItemOut(BaseModel):
+    barcode: str
+    display_name: str
+    manufacturer: str | None = None
+    brand: str | None = None
+    category_slug: str | None = None
+    normalized_amount: Decimal | None = None
+    normalized_unit: str | None = None
+    pack_count: int = 1
+    size_conflict: bool = False
+    similarity_score: float = Field(ge=0.0)
+    min_price: Decimal | None = None
+    max_price: Decimal | None = None
+    store_prices: list[StorePriceOfferOut] = Field(default_factory=list)
+
+
+class ProductSearchResponse(BaseModel):
+    query: str
+    normalized_query: str
+    matching_categories: list[CategoryOut] = Field(default_factory=list)
+    products: list[ProductSearchItemOut] = Field(default_factory=list)
+
+
+class ProductPricesResponse(BaseModel):
+    barcode: str
+    display_name: str
+    manufacturer: str | None = None
+    normalized_amount: Decimal | None = None
+    normalized_unit: str | None = None
+    pack_count: int = 1
+    prices: list[StorePriceOfferOut] = Field(default_factory=list)
+
+
+class ChainFreshnessOut(BaseModel):
+    chain_id: str
+    name_he: str
+    scraper_key: str
+    publish_cadence_hours: int | None = None
+    last_successful_run: dt.datetime | None = None
+    tracked_stores_count: int
+    fresh_stores_count: int
+    fresh_stores_pct: float
+    is_stale: bool
+
+
+class SystemFreshnessResponse(BaseModel):
+    checked_at: dt.datetime
+    total_tracked_stores: int
+    chains: list[ChainFreshnessOut]

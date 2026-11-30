@@ -1,0 +1,169 @@
+from __future__ import annotations
+
+import datetime as dt
+from decimal import Decimal
+from typing import Any
+
+from geoalchemy2 import Geography
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
+from sqlalchemy.dialects.postgresql import CHAR, JSONB
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Chain(Base):
+    __tablename__ = "chains"
+
+    chain_id: Mapped[str] = mapped_column(String(20), primary_key=True)
+    name_he: Mapped[str] = mapped_column(String(100), nullable=False)
+    scraper_key: Mapped[str] = mapped_column(String(60), nullable=False)
+    publish_cadence_hours: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
+class Store(Base):
+    __tablename__ = "stores"
+    __table_args__ = (UniqueConstraint("chain_id", "sub_chain_id", "store_code"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    chain_id: Mapped[str] = mapped_column(String(20), ForeignKey("chains.chain_id"), nullable=False)
+    sub_chain_id: Mapped[str] = mapped_column(String(20), nullable=False)
+    store_code: Mapped[str] = mapped_column(String(20), nullable=False)
+    name: Mapped[str] = mapped_column(String(150), nullable=False)
+    address_raw: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    city: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    location: Mapped[Any | None] = mapped_column(
+        Geography(geometry_type="POINT", srid=4326, spatial_index=False), nullable=True
+    )
+    coord_source: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    is_tracked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    last_synced_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class Category(Base):
+    __tablename__ = "categories"
+
+    slug: Mapped[str] = mapped_column(String(80), primary_key=True)
+    parent_slug: Mapped[str | None] = mapped_column(String(80), ForeignKey("categories.slug"), nullable=True)
+    name_he: Mapped[str] = mapped_column(String(100), nullable=False)
+    default_unit: Mapped[str] = mapped_column(String(10), nullable=False)
+
+
+class Product(Base):
+    __tablename__ = "products"
+
+    barcode: Mapped[str] = mapped_column(String(20), primary_key=True)
+    display_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    search_text: Mapped[str] = mapped_column(Text, nullable=False)
+    manufacturer: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    brand: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    category_slug: Mapped[str | None] = mapped_column(String(80), ForeignKey("categories.slug"), nullable=True)
+    normalized_amount: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
+    normalized_unit: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    pack_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    size_source: Mapped[str] = mapped_column(String(20), nullable=False, default="NONE")
+    size_conflict: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    attributes: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    classification_status: Mapped[str] = mapped_column(String(20), nullable=False, default="PENDING")
+    confidence_score: Mapped[Decimal | None] = mapped_column(Numeric(3, 2), nullable=True)
+    enrichment_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class ProductNameObservation(Base):
+    __tablename__ = "product_name_observations"
+
+    chain_id: Mapped[str] = mapped_column(String(20), ForeignKey("chains.chain_id"), primary_key=True)
+    barcode: Mapped[str] = mapped_column(
+        String(20), ForeignKey("products.barcode", ondelete="CASCADE"), primary_key=True
+    )
+    raw_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    quantity: Mapped[Decimal | None] = mapped_column(Numeric(10, 3), nullable=True)
+    unit_of_measure: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    unit_qty: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    last_seen_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class StorePrice(Base):
+    __tablename__ = "store_prices"
+    __table_args__ = (CheckConstraint("price > 0", name="ck_store_prices_positive"),)
+
+    store_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("stores.id", ondelete="CASCADE"), primary_key=True
+    )
+    barcode: Mapped[str] = mapped_column(
+        String(20), ForeignKey("products.barcode", ondelete="CASCADE"), primary_key=True
+    )
+    price: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    price_updated_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_seen_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class PriceHistory(Base):
+    __tablename__ = "price_history"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    store_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("stores.id", ondelete="CASCADE"), nullable=False
+    )
+    barcode: Mapped[str] = mapped_column(
+        String(20), ForeignKey("products.barcode", ondelete="CASCADE"), nullable=False
+    )
+    old_price: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
+    new_price: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    valid_from: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    recorded_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class StorePromoFlag(Base):
+    __tablename__ = "store_promo_flags"
+
+    store_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("stores.id", ondelete="CASCADE"), primary_key=True
+    )
+    barcode: Mapped[str] = mapped_column(String(20), primary_key=True)
+    promo_id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    club_id: Mapped[str] = mapped_column(String(100), nullable=False, default="0")
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ends_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_seen_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class IngestionFile(Base):
+    __tablename__ = "ingestion_files"
+    __table_args__ = (UniqueConstraint("chain_id", "file_name", "file_hash"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    chain_id: Mapped[str] = mapped_column(String(20), ForeignKey("chains.chain_id"), nullable=False)
+    file_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    file_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    file_published_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    file_hash: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    rows_read: Mapped[int] = mapped_column(Integer, default=0)
+    rows_loaded: Mapped[int] = mapped_column(Integer, default=0)
+    rows_rejected: Mapped[int] = mapped_column(Integer, default=0)
+    invalid_ean13_check_count: Mapped[int] = mapped_column(Integer, default=0)
+    error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    processed_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )

@@ -1,0 +1,9 @@
+[project]
+name = "supermarket-compare"
+version = "0.1.0"
+description = "Israeli Supermarket Price Comparison Web App"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
