@@ -9,6 +9,8 @@ interface CityCentroid {
 interface NearbyStore {
   store_id: number;
   chain_name_he: string;
+  sub_chain_id: string;
+  sub_chain_name: string | null;
   store_code: string;
   name: string;
   address_raw: string | null;
@@ -21,6 +23,8 @@ interface NearbyStore {
 interface StorePriceOffer {
   store_id: number;
   chain_name_he: string;
+  sub_chain_id: string | null;
+  sub_chain_name: string | null;
   store_code: string;
   store_name: string;
   address_raw: string | null;
@@ -45,16 +49,19 @@ interface ProductItem {
   store_prices: StorePriceOffer[];
 }
 
+interface ChainFreshness {
+  chain_id: string;
+  name_he: string;
+  threshold_hours: number;
+  last_successful_run: string | null;
+  tracked_stores_count: number;
+  fresh_stores_count: number;
+  is_stale: boolean;
+}
+
 interface FreshnessInfo {
   total_tracked_stores: number;
-  chains: {
-    chain_id: string;
-    name_he: string;
-    last_successful_run: string | null;
-    tracked_stores_count: number;
-    fresh_stores_count: number;
-    is_stale: boolean;
-  }[];
+  chains: ChainFreshness[];
 }
 
 function formatRelativeTime(iso: string | null): string {
@@ -64,6 +71,13 @@ function formatRelativeTime(iso: string | null): string {
   const diffHours = Math.round(diffMin / 60);
   if (diffHours < 48) return `לפני ${diffHours} שע׳`;
   return `לפני ${Math.round(diffHours / 24)} ימים`;
+}
+
+function formatChainAndFormat(chainHe: string, subChainHe: string | null): string {
+  if (subChainHe && subChainHe !== chainHe) {
+    return `${chainHe} (${subChainHe})`;
+  }
+  return chainHe;
 }
 
 function formatUnitLabel(amount: string | null, unit: string | null, packCount: number): string {
@@ -160,10 +174,33 @@ export default function App() {
     });
   };
 
-  const latestSync = freshness?.chains?.[0]?.last_successful_run ?? null;
+  const staleChains = freshness?.chains.filter((c) => c.is_stale) ?? [];
+  const sortedSyncs = (freshness?.chains ?? [])
+    .map((c) => c.last_successful_run)
+    .filter((v): v is string => Boolean(v))
+    .sort();
+  const latestSync = sortedSyncs.length > 0 ? sortedSyncs[sortedSyncs.length - 1] : null;
 
   return (
     <div className="min-h-screen flex flex-col max-w-3xl mx-auto px-4 py-5">
+      {staleChains.length > 0 && (
+        <div
+          role="alert"
+          className="mb-4 rounded-2xl bg-amber-50 border border-amber-300 p-4 text-sm text-amber-950 shadow-sm"
+        >
+          <div className="font-bold mb-1">אזהרה: נתוני מחירים לא עדכניים בחלק מהרשתות</div>
+          <p className="text-xs leading-relaxed">
+            הרשתות הבאות חרגו מסף הרעננות ({staleChains[0].threshold_hours} שעות):{" "}
+            <span className="font-semibold">
+              {staleChains
+                .map((c) => `${c.name_he} (${formatRelativeTime(c.last_successful_run)})`)
+                .join(" · ")}
+            </span>
+            . המחירים המוצגים עבורן מבוססים על הקליטה האחרונה שזמינה במערכת.
+          </p>
+        </div>
+      )}
+
       <header className="bg-white rounded-2xl shadow-sm border border-slate-200 p-4 mb-4">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
           <h1 className="text-xl font-bold text-slate-900">השוואת מחירי סופרמרקטים</h1>
@@ -171,6 +208,24 @@ export default function App() {
             {nearbyStores.length} סניפים בטווח · עודכן {formatRelativeTime(latestSync)}
           </span>
         </div>
+
+        {freshness && freshness.chains.length > 0 && (
+          <div className="flex flex-wrap gap-1.5 mb-3 text-xs">
+            {freshness.chains.map((ch) => (
+              <span
+                key={ch.chain_id}
+                className={
+                  ch.is_stale
+                    ? "bg-amber-100 text-amber-900 border border-amber-300 px-2.5 py-0.5 rounded-full"
+                    : "bg-slate-100 text-slate-700 border border-slate-200 px-2.5 py-0.5 rounded-full"
+                }
+              >
+                {ch.name_he}: {ch.fresh_stores_count}/{ch.tracked_stores_count} סניפים ·{" "}
+                {formatRelativeTime(ch.last_successful_run)}
+              </span>
+            ))}
+          </div>
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
           <div>
@@ -219,7 +274,7 @@ export default function App() {
         {nearbyStores.length === 0 ? (
           <div className="mt-3 rounded-xl bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900 flex items-center justify-between gap-2">
             <span>
-              לא נמצאו סניפים במעקב בטווח של {radiusKm} ק"מ מ{selectedCity}. בגרסה v1 הנתונים מכסים את סניפי אזור חולון.
+              לא נמצאו סניפים במעקב בטווח של {radiusKm} ק"מ מ{selectedCity}. בגרסה v1 הנתונים מכסים את חולון והערים הסמוכות.
             </span>
             <button
               type="button"
@@ -233,13 +288,20 @@ export default function App() {
             </button>
           </div>
         ) : (
-          <div className="mt-3 flex flex-wrap gap-2 text-xs text-slate-600">
-            {nearbyStores.map((st) => (
-              <span key={st.store_id} className="bg-slate-100 px-2.5 py-1 rounded-lg">
-                {st.chain_name_he} — {st.name} ({st.address_raw}) · {st.distance_km} ק"מ
-              </span>
-            ))}
-          </div>
+          <details className="mt-3 text-xs text-slate-600">
+            <summary className="cursor-pointer font-medium text-slate-700 select-none">
+              הצגת רשימת {nearbyStores.length} הסניפים שבטווח ({radiusKm} ק"מ)
+            </summary>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {nearbyStores.map((st) => (
+                <span key={st.store_id} className="bg-slate-100 px-2.5 py-1 rounded-lg">
+                  {formatChainAndFormat(st.chain_name_he, st.sub_chain_name)} — {st.name}
+                  {st.address_raw && st.address_raw !== "unknown" ? ` (${st.address_raw})` : ""} ·{" "}
+                  {st.distance_km} ק"מ
+                </span>
+              ))}
+            </div>
+          </details>
         )}
       </header>
 
@@ -317,14 +379,17 @@ export default function App() {
                     <div key={sp.store_id} className="py-2 flex items-center justify-between gap-2 text-sm">
                       <div>
                         <div className="font-medium text-slate-800">
-                          {sp.chain_name_he} — {sp.store_name}
-                          {sp.address_raw ? ` (${sp.address_raw})` : ""}
+                          {formatChainAndFormat(sp.chain_name_he, sp.sub_chain_name)} — {sp.store_name}
+                          {sp.address_raw && sp.address_raw !== "unknown" ? ` (${sp.address_raw})` : ""}
                         </div>
-                        <div className="flex flex-wrap gap-1.5 mt-0.5 text-xs text-slate-500">
+                        <div className="flex flex-wrap items-center gap-1.5 mt-0.5 text-xs text-slate-500">
                           {sp.distance_km !== null && <span>{sp.distance_km} ק"מ (קו אווירי)</span>}
                           {sp.has_promo && (
-                            <span className="bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded font-medium">
-                              יש מבצע בסניף
+                            <span
+                              title={sp.promo_description ?? undefined}
+                              className="bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded font-medium"
+                            >
+                              יש מבצע בסניף{sp.promo_description ? `: ${sp.promo_description}` : ""}
                             </span>
                           )}
                           {sp.has_club_promo && (

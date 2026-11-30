@@ -6,7 +6,8 @@ A Mobile-First Hebrew (RTL) web application for comparing grocery prices across 
 
 - **M0 (Phase 0 — Data Verification):** Complete (`PHASE0_REPORT.md`).
 - **M1 (Vertical Slice — 1 Chain):** Complete (`RAMI_LEVY` tracked stores in Holon, PostgreSQL 16 + PostGIS + `pg_trgm`, Alembic migrations, streaming XML ETL, FastAPI `/api/v1` endpoints, minimal React RTL UI, and `pytest` suite).
-- **M2–M5:** Pending (see `SPEC.md`).
+- **M2 (All v1 Chains, Promos, Freshness & Worker):** Complete (`RAMI_LEVY`, `YOHANANOF`, and `SHUFERSAL` grocery sub-chains across 60 OSM-geocoded stores in Holon, Bat Yam, Rishon LeZion, Azor, and Tel Aviv-Yafo; daily `PriceFull` + `PromoFull` ingestion with `ClubID 0` vs club-only badges; per-chain freshness & stale warnings; `run-daily` CLI + scheduled `worker` service; `docs/BASKET_COVERAGE.md`).
+- **M3–M5:** Pending (see `SPEC.md`).
 
 ## Running Locally with Docker Compose
 
@@ -14,13 +15,13 @@ A Mobile-First Hebrew (RTL) web application for comparing grocery prices across 
    ```bash
    cp .env.example .env
    ```
-2. Build and start PostgreSQL (`db`), FastAPI (`api`), and the Vite React UI (`frontend`):
+2. Build and start PostgreSQL (`db`), FastAPI (`api`), the scheduled ETL worker (`worker`), and the Vite React UI (`frontend`):
    ```bash
    docker compose up -d --build
    ```
-3. Download and ingest the tracked `RAMI_LEVY` stores:
+3. Run an immediate daily ingestion (`Stores` + `PriceFull` + `PromoFull` across all 60 tracked v1 stores):
    ```bash
-   docker compose exec api python -m app.etl.cli run-chain --chain RAMI_LEVY
+   docker compose exec api python -m app.etl.cli run-daily --with-stores
    ```
 4. Open:
    - **Web UI (Hebrew RTL):** `http://localhost:5173`

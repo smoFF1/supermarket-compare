@@ -9,14 +9,14 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.etl.normalize import normalize_store_code, parse_filename_published_at
+from app.etl.normalize import CHAINS_REGISTRY, normalize_store_code, parse_filename_published_at
 
 PRICE_FULL_NAME_RE = re.compile(
-    r"^PriceFull(?P<chain>\d{13})-(?P<sub>\d+)-(?P<store>\d+)-(?P<date>\d{8})-(?P<time>\d{4,6})(?:\.\w+)?$",
+    r"^PriceFull(?P<chain>\d{13})-(?P<sub>\d+)-(?P<store>\d+)-(?P<date>\d{8})-?(?P<time>\d{4,6})(?:\.\w+)?$",
     re.I,
 )
 PROMO_FULL_NAME_RE = re.compile(
-    r"^PromoFull(?P<chain>\d{13})-(?P<sub>\d+)-(?P<store>\d+)-(?P<date>\d{8})-(?P<time>\d{4,6})(?:\.\w+)?$",
+    r"^PromoFull(?P<chain>\d{13})-(?P<sub>\d+)-(?P<store>\d+)-(?P<date>\d{8})-?(?P<time>\d{4,6})(?:\.\w+)?$",
     re.I,
 )
 
@@ -26,6 +26,17 @@ class DownloadedFile:
     chain_scraper_key: str
     file_type: str  # Stores / PriceFull / PromoFull
     path: Path
+
+
+def _classify_file_type(file_name: str, default_type: str = "PriceFull") -> str:
+    low = file_name.lower()
+    if low.startswith("stores"):
+        return "Stores"
+    if low.startswith("promofull"):
+        return "PromoFull"
+    if low.startswith("pricefull"):
+        return "PriceFull"
+    return default_type
 
 
 class Downloader(abc.ABC):
@@ -41,11 +52,17 @@ class Downloader(abc.ABC):
     ) -> list[DownloadedFile]:
         raise NotImplementedError
 
+    @abc.abstractmethod
+    def download_latest_promo_full_for_stores(
+        self, scraper_key: str, tracked_store_codes: set[str]
+    ) -> list[DownloadedFile]:
+        raise NotImplementedError
+
 
 class IlSupermarketDownloader(Downloader):
     """Wraps pinned il-supermarket-scraper==1.1.2, fetching only tracked-store latest files."""
 
-    def __init__(self, raw_dir: Path, timeout_seconds: int = 900) -> None:
+    def __init__(self, raw_dir: Path, timeout_seconds: int = 1200) -> None:
         self.raw_dir = raw_dir
         self.timeout_seconds = timeout_seconds
 
@@ -80,7 +97,7 @@ class IlSupermarketDownloader(Downloader):
             ]
 
     def _download_exact_names(
-        self, scraper_key: str, file_types: list[str], exact_names: list[str], logical_type: str
+        self, scraper_key: str, file_types: list[str], exact_names: list[str], default_logical_type: str
     ) -> list[DownloadedFile]:
         if not exact_names:
             return []
@@ -110,8 +127,33 @@ class IlSupermarketDownloader(Downloader):
             for p in sorted(f for f in out_dir.rglob("*") if f.is_file()):
                 target = dest_dir / p.name
                 shutil.move(str(p), str(target))
-                downloaded.append(DownloadedFile(scraper_key, logical_type, target))
+                downloaded.append(
+                    DownloadedFile(scraper_key, _classify_file_type(p.name, default_logical_type), target)
+                )
         return downloaded
+
+    @staticmethod
+    def _pick_latest_per_store(
+        names: list[str],
+        pattern: re.Pattern[str],
+        norm_targets: set[str],
+        expected_chain_id: str | None = None,
+    ) -> list[str]:
+        best_by_store: dict[str, tuple[tuple[str, str], str]] = {}
+        for n in names:
+            m = pattern.match(n)
+            if not m:
+                continue
+            if expected_chain_id and m["chain"] != expected_chain_id:
+                continue
+            sc = normalize_store_code(m["store"])
+            if sc not in norm_targets:
+                continue
+            ts_key = (m["date"], m["time"].ljust(6, "0"))
+            prev = best_by_store.get(sc)
+            if prev is None or ts_key >= prev[0]:
+                best_by_store[sc] = (ts_key, n)
+        return sorted(v[1] for v in best_by_store.values())
 
     def download_stores(self, scraper_key: str) -> list[DownloadedFile]:
         names = self._list_remote_files(scraper_key, ["STORE_FILE"])
@@ -127,22 +169,32 @@ class IlSupermarketDownloader(Downloader):
         if not tracked_store_codes:
             return []
         norm_targets = {normalize_store_code(s) for s in tracked_store_codes}
+        expected_cid = str(CHAINS_REGISTRY.get(scraper_key, {}).get("chain_id") or "") or None
         names = self._list_remote_files(scraper_key, ["PRICE_FULL_FILE"])
-        best_by_store: dict[str, str] = {}
-        for n in names:
-            m = PRICE_FULL_NAME_RE.match(n)
-            if not m:
-                continue
-            sc = normalize_store_code(m["store"])
-            if sc not in norm_targets:
-                continue
-            prev = best_by_store.get(sc)
-            if prev is None or (m["date"], m["time"]) > (
-                PRICE_FULL_NAME_RE.match(prev)["date"],  # type: ignore[index]
-                PRICE_FULL_NAME_RE.match(prev)["time"],  # type: ignore[index]
-            ):
-                best_by_store[sc] = n
+        chosen = self._pick_latest_per_store(names, PRICE_FULL_NAME_RE, norm_targets, expected_cid)
+        return self._download_exact_names(scraper_key, ["PRICE_FULL_FILE"], chosen, "PriceFull")
 
-        return self._download_exact_names(
-            scraper_key, ["PRICE_FULL_FILE"], sorted(best_by_store.values()), "PriceFull"
-        )
+    def download_latest_promo_full_for_stores(
+        self, scraper_key: str, tracked_store_codes: set[str]
+    ) -> list[DownloadedFile]:
+        if not tracked_store_codes:
+            return []
+        norm_targets = {normalize_store_code(s) for s in tracked_store_codes}
+        expected_cid = str(CHAINS_REGISTRY.get(scraper_key, {}).get("chain_id") or "") or None
+        names = self._list_remote_files(scraper_key, ["PROMO_FULL_FILE"])
+        chosen = self._pick_latest_per_store(names, PROMO_FULL_NAME_RE, norm_targets, expected_cid)
+        return self._download_exact_names(scraper_key, ["PROMO_FULL_FILE"], chosen, "PromoFull")
+
+    def download_daily_for_stores(
+        self, scraper_key: str, tracked_store_codes: set[str]
+    ) -> list[DownloadedFile]:
+        """Single-pass listing + single-pass download for both PriceFull and PromoFull of tracked stores."""
+        if not tracked_store_codes:
+            return []
+        norm_targets = {normalize_store_code(s) for s in tracked_store_codes}
+        expected_cid = str(CHAINS_REGISTRY.get(scraper_key, {}).get("chain_id") or "") or None
+        file_types = ["PRICE_FULL_FILE", "PROMO_FULL_FILE"]
+        names = self._list_remote_files(scraper_key, file_types)
+        chosen_pf = self._pick_latest_per_store(names, PRICE_FULL_NAME_RE, norm_targets, expected_cid)
+        chosen_pr = self._pick_latest_per_store(names, PROMO_FULL_NAME_RE, norm_targets, expected_cid)
+        return self._download_exact_names(scraper_key, file_types, chosen_pf + chosen_pr, "PriceFull")

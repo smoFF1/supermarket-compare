@@ -26,12 +26,26 @@ from app.schemas import (
 router = APIRouter(prefix="/api/v1", tags=["v1"])
 
 
+def _freshness_threshold_hours(now_utc: dt.datetime) -> float:
+    """SPEC Section 10: >72h across Shabbat/Sunday recovery & Israeli holidays, >48h on weekdays."""
+    now_il = now_utc.astimezone(ISRAEL_TZ)
+    if now_il.weekday() in (5, 6):
+        return 72.0
+    try:
+        import holidays
+
+        il_holidays = holidays.country_holidays("IL", years={now_il.year, now_il.year - 1})
+        if now_il.date() in il_holidays or (now_il.date() - dt.timedelta(days=1)) in il_holidays:
+            return 72.0
+    except Exception:  # noqa: BLE001
+        pass
+    return 48.0
+
+
 def _is_chain_stale(last_ok: dt.datetime | None, now_utc: dt.datetime) -> bool:
     if last_ok is None:
         return True
-    now_il = now_utc.astimezone(ISRAEL_TZ)
-    # SPEC Section 10: >72h across Shabbat/Sunday morning, >48h on weekdays
-    threshold_hours = 72.0 if now_il.weekday() in (5, 6) else 48.0
+    threshold_hours = _freshness_threshold_hours(now_utc)
     return (now_utc - last_ok).total_seconds() > threshold_hours * 3600.0
 
 
@@ -68,10 +82,12 @@ def get_nearby_stores(
                    s.chain_id,
                    c.name_he AS chain_name_he,
                    s.sub_chain_id,
+                   s.sub_chain_name,
                    s.store_code,
                    s.name,
                    s.address_raw,
                    s.city,
+                   s.match_quality,
                    ROUND((ST_Distance(
                      s.location,
                      ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography
@@ -80,6 +96,7 @@ def get_nearby_stores(
               FROM stores s
               JOIN chains c ON c.chain_id = s.chain_id
              WHERE s.is_tracked = TRUE
+               AND c.is_active = TRUE
                AND s.location IS NOT NULL
                AND ST_DWithin(
                      s.location,
@@ -102,10 +119,12 @@ def get_nearby_stores(
                 chain_id=r["chain_id"],
                 chain_name_he=r["chain_name_he"],
                 sub_chain_id=r["sub_chain_id"],
+                sub_chain_name=r["sub_chain_name"],
                 store_code=r["store_code"],
                 name=r["name"],
                 address_raw=r["address_raw"],
                 city=r["city"],
+                match_quality=r["match_quality"],
                 distance_km=float(r["distance_km"]) if r["distance_km"] is not None else None,
                 last_synced_at=synced,
                 stale=_is_chain_stale(synced, now_utc),
@@ -140,6 +159,8 @@ def _fetch_prices_for_barcodes(
                s.id AS store_id,
                s.chain_id,
                c.name_he AS chain_name_he,
+               s.sub_chain_id,
+               s.sub_chain_name,
                s.store_code,
                s.name AS store_name,
                s.address_raw,
@@ -169,8 +190,9 @@ def _fetch_prices_for_barcodes(
                (
                  SELECT pf.description FROM store_promo_flags pf
                   WHERE pf.store_id = s.id AND pf.barcode = v.barcode
+                    AND pf.club_id = '0'
                     AND (pf.ends_at IS NULL OR pf.ends_at > NOW())
-                  ORDER BY CASE WHEN pf.club_id = '0' THEN 0 ELSE 1 END, pf.last_seen_at DESC
+                  ORDER BY pf.last_seen_at DESC
                   LIMIT 1
                ) AS promo_description
           FROM v_current_prices v
@@ -178,6 +200,7 @@ def _fetch_prices_for_barcodes(
           JOIN chains c ON c.chain_id = s.chain_id
          WHERE v.barcode = ANY(:barcodes)
            AND s.is_tracked = TRUE
+           AND c.is_active = TRUE
            AND (
              NOT :has_geo
              OR (
@@ -209,6 +232,8 @@ def _fetch_prices_for_barcodes(
             store_id=r["store_id"],
             chain_id=r["chain_id"],
             chain_name_he=r["chain_name_he"],
+            sub_chain_id=r["sub_chain_id"],
+            sub_chain_name=r["sub_chain_name"],
             store_code=r["store_code"],
             store_name=r["store_name"],
             address_raw=r["address_raw"],
@@ -254,7 +279,6 @@ def search_products(
     ).mappings()
     matching_cats = [CategoryOut(**dict(r)) for r in cat_rows]
 
-    # Combine GIN-indexed substring match with pg_trgm similarity() ordering (SPEC Section 6)
     prod_rows = db.execute(
         text(
             """
@@ -288,7 +312,8 @@ def search_products(
                AND EXISTS (
                  SELECT 1 FROM v_current_prices v
                  JOIN stores s ON s.id = v.store_id
-                 WHERE v.barcode = p.barcode AND s.is_tracked = TRUE
+                 JOIN chains c ON c.chain_id = s.chain_id
+                 WHERE v.barcode = p.barcode AND s.is_tracked = TRUE AND c.is_active = TRUE
                )
              ORDER BY rank_score DESC, p.barcode ASC
              LIMIT :limit;
@@ -375,6 +400,9 @@ def get_product_prices(
 @router.get("/system/freshness", response_model=SystemFreshnessResponse)
 def get_system_freshness(db: Session = Depends(get_db)) -> SystemFreshnessResponse:
     now_utc = dt.datetime.now(dt.timezone.utc)
+    threshold_h = _freshness_threshold_hours(now_utc)
+    fresh_cutoff = now_utc - dt.timedelta(hours=threshold_h)
+
     rows = db.execute(
         text(
             """
@@ -385,12 +413,14 @@ def get_system_freshness(db: Session = Depends(get_db)) -> SystemFreshnessRespon
                    (
                      SELECT MAX(f.processed_at)
                        FROM ingestion_files f
-                      WHERE f.chain_id = c.chain_id AND f.status = 'SUCCESS'
+                      WHERE f.chain_id = c.chain_id
+                        AND f.file_type IN ('PriceFull', 'PromoFull', 'Stores')
+                        AND f.status = 'SUCCESS'
                    ) AS last_successful_run,
                    COUNT(s.id) FILTER (WHERE s.is_tracked = TRUE) AS tracked_stores_count,
                    COUNT(s.id) FILTER (
                      WHERE s.is_tracked = TRUE
-                       AND s.last_synced_at > NOW() - INTERVAL '48 hours'
+                       AND s.last_synced_at > :fresh_cutoff
                    ) AS fresh_stores_count
               FROM chains c
               LEFT JOIN stores s ON s.chain_id = c.chain_id
@@ -398,7 +428,8 @@ def get_system_freshness(db: Session = Depends(get_db)) -> SystemFreshnessRespon
              GROUP BY c.chain_id, c.name_he, c.scraper_key, c.publish_cadence_hours
              ORDER BY c.chain_id ASC;
             """
-        )
+        ),
+        {"fresh_cutoff": fresh_cutoff},
     ).mappings()
 
     chains_out: list[ChainFreshnessOut] = []
@@ -415,6 +446,7 @@ def get_system_freshness(db: Session = Depends(get_db)) -> SystemFreshnessRespon
                 name_he=r["name_he"],
                 scraper_key=r["scraper_key"],
                 publish_cadence_hours=r["publish_cadence_hours"],
+                threshold_hours=int(threshold_h),
                 last_successful_run=last_ok,
                 tracked_stores_count=tracked,
                 fresh_stores_count=fresh,

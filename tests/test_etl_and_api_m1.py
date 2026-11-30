@@ -67,15 +67,19 @@ def isolated_test_db() -> Generator[str, None, None]:
         from alembic.operations import Operations
         import importlib.util
 
-        spec = importlib.util.spec_from_file_location(
-            "m0001", PROJECT_ROOT / "alembic" / "versions" / "0001_initial_schema.py"
-        )
-        assert spec and spec.loader
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
         mc = MigrationContext.configure(connection)
-        with Operations.context(mc):
-            mod.upgrade()
+        for mod_name, rel_file in (
+            ("m0001", "0001_initial_schema.py"),
+            ("m0002", "0002_m2_stores_and_rejections.py"),
+        ):
+            spec = importlib.util.spec_from_file_location(
+                mod_name, PROJECT_ROOT / "alembic" / "versions" / rel_file
+            )
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            with Operations.context(mc):
+                mod.upgrade()
 
     TestSessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 

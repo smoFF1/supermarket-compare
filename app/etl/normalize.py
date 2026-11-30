@@ -48,6 +48,13 @@ CHAINS_REGISTRY: dict[str, dict[str, object]] = {
     },
 }
 
+# Approved v1 chains per owner decision
+V1_ACTIVE_CHAINS: tuple[str, ...] = ("RAMI_LEVY", "YOHANANOF", "SHUFERSAL")
+
+CHAIN_ID_TO_NAME_HE: dict[str, str] = {
+    str(v["chain_id"]): str(v["name_he"]) for v in CHAINS_REGISTRY.values()
+}
+
 NON_TRUNCATING_CHAIN_IDS = {
     str(v["chain_id"]) for v in CHAINS_REGISTRY.values() if not v["truncates_names"]
 }
@@ -121,8 +128,8 @@ def normalize_barcode(raw_code: str | None, is_weighted_raw: str | None) -> Barc
         return BarcodeResult(None, False, "weighted")
 
     code = (raw_code or "").strip()
-    if not code or not code.isdigit():
-        return BarcodeResult(None, False, "non_digit_or_empty")
+    if not code or not code.isdigit() or not code.lstrip("0"):
+        return BarcodeResult(None, False, "short_internal_code")
 
     length = len(code)
     if length == 13:
@@ -132,11 +139,11 @@ def normalize_barcode(raw_code: str | None, is_weighted_raw: str | None) -> Barc
         padded = code.zfill(13)
         if ean13_check_digit_ok(padded):
             return BarcodeResult(padded, invalid_ean13_check=False)
-        return BarcodeResult(None, False, "invalid_padded_ean13")
+        return BarcodeResult(None, False, "invalid_check_digit")
     if length == 8:
         return BarcodeResult(code, invalid_ean13_check=False)
 
-    return BarcodeResult(None, False, "internal_plu_length")
+    return BarcodeResult(None, False, "short_internal_code")
 
 
 def normalize_search_text(

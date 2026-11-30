@@ -17,10 +17,12 @@ class NearbyStoreOut(BaseModel):
     chain_id: str
     chain_name_he: str
     sub_chain_id: str
+    sub_chain_name: str | None = None
     store_code: str
     name: str
     address_raw: str | None = None
     city: str | None = None
+    match_quality: str | None = None
     distance_km: float | None = None
     last_synced_at: dt.datetime | None = None
     stale: bool = False
@@ -37,6 +39,8 @@ class StorePriceOfferOut(BaseModel):
     store_id: int
     chain_id: str
     chain_name_he: str
+    sub_chain_id: str | None = None
+    sub_chain_name: str | None = None
     store_code: str
     store_name: str
     address_raw: str | None = None
@@ -90,6 +94,7 @@ class ChainFreshnessOut(BaseModel):
     name_he: str
     scraper_key: str
     publish_cadence_hours: int | None = None
+    threshold_hours: int = 48
     last_successful_run: dt.datetime | None = None
     tracked_stores_count: int
     fresh_stores_count: int

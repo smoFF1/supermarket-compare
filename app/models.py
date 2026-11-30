@@ -43,6 +43,7 @@ class Store(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     chain_id: Mapped[str] = mapped_column(String(20), ForeignKey("chains.chain_id"), nullable=False)
     sub_chain_id: Mapped[str] = mapped_column(String(20), nullable=False)
+    sub_chain_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
     store_code: Mapped[str] = mapped_column(String(20), nullable=False)
     name: Mapped[str] = mapped_column(String(150), nullable=False)
     address_raw: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -51,6 +52,7 @@ class Store(Base):
         Geography(geometry_type="POINT", srid=4326, spatial_index=False), nullable=True
     )
     coord_source: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    match_quality: Mapped[str | None] = mapped_column(String(30), nullable=True)
     is_tracked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     last_synced_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -163,6 +165,10 @@ class IngestionFile(Base):
     rows_loaded: Mapped[int] = mapped_column(Integer, default=0)
     rows_rejected: Mapped[int] = mapped_column(Integer, default=0)
     invalid_ean13_check_count: Mapped[int] = mapped_column(Integer, default=0)
+    rejected_weighted_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    rejected_short_code_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    rejected_invalid_check_digit_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    rejected_nonpositive_price_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     processed_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

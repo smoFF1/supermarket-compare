@@ -12,6 +12,7 @@ import psycopg
 
 from app.etl.normalize import (
     CHAINS_REGISTRY,
+    V1_ACTIVE_CHAINS,
     normalize_search_text,
     normalize_store_code,
     parse_filename_published_at,
@@ -20,6 +21,7 @@ from app.etl.normalize import (
 from app.etl.parser import (
     load_cbs_localities,
     parse_price_full_xml,
+    parse_promo_full_xml,
     parse_stores_xml,
 )
 
@@ -34,6 +36,10 @@ class IngestionOutcome:
     rows_loaded: int = 0
     rows_rejected: int = 0
     invalid_ean13_check_count: int = 0
+    rejected_weighted_count: int = 0
+    rejected_short_code_count: int = 0
+    rejected_invalid_check_digit_count: int = 0
+    rejected_nonpositive_price_count: int = 0
     price_changes_logged: int = 0
     error_summary: str | None = None
 
@@ -66,10 +72,26 @@ def ensure_chain(conn: psycopg.Connection, scraper_key: str) -> str:
     return chain_id
 
 
-def load_store_coordinates_csv(csv_path: Path) -> dict[tuple[str, str, str], tuple[float, float, str]]:
+def ensure_active_v1_chains(conn: psycopg.Connection) -> list[str]:
+    """Ensure only the approved v1 chains are marked is_active = TRUE."""
+    active_cids: list[str] = []
+    for sk in V1_ACTIVE_CHAINS:
+        active_cids.append(ensure_chain(conn, sk))
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE chains SET is_active = FALSE WHERE NOT (chain_id = ANY(%s));",
+            (active_cids,),
+        )
+    conn.commit()
+    return active_cids
+
+
+def load_store_coordinates_csv(
+    csv_path: Path,
+) -> dict[tuple[str, str, str], tuple[float, float, str, str | None]]:
     if not csv_path.exists():
         return {}
-    coords: dict[tuple[str, str, str], tuple[float, float, str]] = {}
+    coords: dict[tuple[str, str, str], tuple[float, float, str, str | None]] = {}
     with csv_path.open("r", encoding="utf-8") as fh:
         for row in csv.DictReader(fh):
             chain_id = (row.get("chain_id") or "").strip()
@@ -80,7 +102,9 @@ def load_store_coordinates_csv(csv_path: Path) -> dict[tuple[str, str, str], tup
             lat = float(row["lat"])
             lng = float(row["lng"])
             source = (row.get("source") or "manual").strip()[:30]
-            coords[(chain_id, sub_id, store_code)] = (lat, lng, source)
+            mq_raw = (row.get("match_quality") or "").strip()[:30]
+            match_quality = mq_raw or None
+            coords[(chain_id, sub_id, store_code)] = (lat, lng, source, match_quality)
     return coords
 
 
@@ -89,19 +113,33 @@ def sync_store_coordinates(conn: psycopg.Connection, coordinates_csv: Path) -> i
     coords = load_store_coordinates_csv(coordinates_csv)
     updated = 0
     with conn.cursor() as cur:
-        # Reset is_tracked so CSV remains the single source of truth
         cur.execute("UPDATE stores SET is_tracked = FALSE;")
-        for (chain_id, sub_id, store_code), (lat, lng, source) in coords.items():
+        for (chain_id, sub_id, store_code), (lat, lng, source, match_quality) in coords.items():
             cur.execute(
                 """
                 UPDATE stores
                    SET location = ST_SetSRID(ST_MakePoint(%s, %s), 4326)::geography,
                        coord_source = %s,
+                       match_quality = %s,
                        is_tracked = TRUE
                  WHERE chain_id = %s AND sub_chain_id = %s AND store_code = %s;
                 """,
-                (lng, lat, source, chain_id, sub_id, store_code),
+                (lng, lat, source, match_quality, chain_id, sub_id, store_code),
             )
+            if cur.rowcount == 0:
+                # Fallback when store_code is unique within chain_id
+                cur.execute(
+                    """
+                    UPDATE stores
+                       SET location = ST_SetSRID(ST_MakePoint(%s, %s), 4326)::geography,
+                           coord_source = %s,
+                           match_quality = %s,
+                           is_tracked = TRUE
+                     WHERE chain_id = %s AND store_code = %s
+                       AND (SELECT COUNT(*) FROM stores s2 WHERE s2.chain_id = %s AND s2.store_code = %s) = 1;
+                    """,
+                    (lng, lat, source, match_quality, chain_id, store_code, chain_id, store_code),
+                )
             updated += cur.rowcount
     conn.commit()
     return updated
@@ -117,6 +155,38 @@ def _already_ingested(conn: psycopg.Connection, chain_id: str, file_name: str, f
             (chain_id, file_name, file_hash),
         )
         return cur.fetchone() is not None
+
+
+def _resolve_tracked_store_id(
+    cur: psycopg.Cursor,
+    chain_id: str,
+    sub_chain_id: str,
+    store_code: str,
+) -> int | None:
+    """Resolve tracked store_id: primary match (chain_id, sub_chain_id, store_code),
+    falling back to (chain_id, store_code) when store_code is unique within chain_id."""
+    cur.execute(
+        """
+        SELECT id, is_tracked FROM stores
+         WHERE chain_id = %s AND sub_chain_id = %s AND store_code = %s;
+        """,
+        (chain_id, sub_chain_id, store_code),
+    )
+    row = cur.fetchone()
+    if row is not None:
+        return int(row[0]) if row[1] else None
+
+    cur.execute(
+        """
+        SELECT id, is_tracked FROM stores
+         WHERE chain_id = %s AND store_code = %s;
+        """,
+        (chain_id, store_code),
+    )
+    rows = cur.fetchall()
+    if len(rows) == 1:
+        return int(rows[0][0]) if rows[0][1] else None
+    return None
 
 
 def ingest_stores_file(
@@ -142,21 +212,34 @@ def ingest_stores_file(
                 cid = st.chain_id or chain_id
                 cur.execute(
                     """
-                    INSERT INTO stores (chain_id, sub_chain_id, store_code, name, address_raw, city, is_tracked)
-                    VALUES (%s, %s, %s, %s, %s, %s, FALSE)
+                    INSERT INTO stores (
+                      chain_id, sub_chain_id, sub_chain_name, store_code, name, address_raw, city, is_tracked
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, FALSE)
                     ON CONFLICT (chain_id, sub_chain_id, store_code) DO UPDATE
-                      SET name = EXCLUDED.name,
+                      SET sub_chain_name = COALESCE(EXCLUDED.sub_chain_name, stores.sub_chain_name),
+                          name = EXCLUDED.name,
                           address_raw = EXCLUDED.address_raw,
                           city = COALESCE(EXCLUDED.city, stores.city);
                     """,
-                    (cid, st.sub_chain_id, st.store_code, st.name[:150], st.address_raw, st.city),
+                    (
+                        cid,
+                        st.sub_chain_id,
+                        st.sub_chain_name,
+                        st.store_code,
+                        st.name[:150],
+                        st.address_raw,
+                        st.city,
+                    ),
                 )
             cur.execute(
                 """
                 INSERT INTO ingestion_files
                   (chain_id, file_name, file_type, file_published_at, file_hash, status,
-                   rows_read, rows_loaded, rows_rejected, invalid_ean13_check_count)
-                VALUES (%s, %s, 'Stores', %s, %s, 'SUCCESS', %s, %s, 0, 0)
+                   rows_read, rows_loaded, rows_rejected, invalid_ean13_check_count,
+                   rejected_weighted_count, rejected_short_code_count,
+                   rejected_invalid_check_digit_count, rejected_nonpositive_price_count)
+                VALUES (%s, %s, 'Stores', %s, %s, 'SUCCESS', %s, %s, 0, 0, 0, 0, 0, 0)
                 ON CONFLICT (chain_id, file_name, file_hash) DO UPDATE
                   SET status = 'SUCCESS',
                       rows_read = EXCLUDED.rows_read,
@@ -211,7 +294,6 @@ def ingest_price_full_file(
     published_at = parse_filename_published_at(file_name)
     seen_at = dt.datetime.now(dt.timezone.utc)
 
-    # Pre-extract store hint from filename if standard format
     fb_sub, fb_store = "1", "0"
     m_fn = _FNAME_STORE_RE.match(file_name)
     if m_fn:
@@ -228,25 +310,23 @@ def ingest_price_full_file(
         effective_chain = parsed.chain_id or chain_id
 
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT id, is_tracked FROM stores
-                 WHERE chain_id = %s AND sub_chain_id = %s AND store_code = %s;
-                """,
-                (effective_chain, parsed.sub_chain_id, parsed.store_code),
+            store_id = _resolve_tracked_store_id(
+                cur, effective_chain, parsed.sub_chain_id, parsed.store_code
             )
-            row = cur.fetchone()
-            if row is None or not row[1]:
+            if store_id is None:
                 return IngestionOutcome(
                     chain_id=effective_chain,
                     file_name=file_name,
                     file_type="PriceFull",
                     status="SKIPPED_UNTRACKED_STORE",
                     rows_read=parsed.rows_read,
+                    rows_rejected=parsed.rows_rejected,
+                    rejected_weighted_count=parsed.rejected_weighted_count,
+                    rejected_short_code_count=parsed.rejected_short_code_count,
+                    rejected_invalid_check_digit_count=parsed.rejected_invalid_check_digit_count,
+                    rejected_nonpositive_price_count=parsed.rejected_nonpositive_price_count,
                 )
-            store_id = int(row[0])
 
-            # Bulk COPY into unconstrained temporary staging table (SPEC Section 3 & 5.2)
             cur.execute(
                 """
                 CREATE TEMP TABLE tmp_price_stage (
@@ -295,7 +375,22 @@ def ingest_price_full_file(
                         )
                     )
 
-            # 1. Seed new products (single-chain values initially; multi-chain canonical reconciled below)
+            # Track barcodes whose per-chain observation is new or changed so reconciliation is incremental
+            cur.execute(
+                """
+                CREATE TEMP TABLE tmp_obs_diff ON COMMIT DROP AS
+                SELECT s.barcode
+                  FROM tmp_price_stage s
+                  LEFT JOIN product_name_observations o
+                    ON o.chain_id = %s AND o.barcode = s.barcode
+                 WHERE o.barcode IS NULL
+                    OR (o.raw_name, o.quantity, o.unit_of_measure, o.unit_qty)
+                       IS DISTINCT FROM (s.raw_name, s.quantity, s.unit_of_measure, s.unit_qty);
+                """,
+                (effective_chain,),
+            )
+
+            # 1. Seed new products
             cur.execute(
                 """
                 INSERT INTO products (
@@ -330,8 +425,7 @@ def ingest_price_full_file(
                 (effective_chain, seen_at),
             )
 
-            # 3. Reconcile canonical display_name, size, size_conflict, and search_text for products
-            #    that have observations in >= 2 chains (or refresh single-chain product from stage)
+            # 3. Reconcile canonical display_name, size, size_conflict, and search_text for changed observations
             cur.execute(
                 """
                 UPDATE products p
@@ -343,6 +437,7 @@ def ingest_price_full_file(
                        size_source = s.size_source,
                        size_conflict = FALSE
                   FROM tmp_price_stage s
+                  JOIN tmp_obs_diff d ON d.barcode = s.barcode
                  WHERE p.barcode = s.barcode
                    AND (SELECT COUNT(*) FROM product_name_observations o WHERE o.barcode = p.barcode) = 1;
                 """
@@ -355,8 +450,8 @@ def ingest_price_full_file(
                   JOIN products p ON p.barcode = o.barcode
                   LEFT JOIN categories c ON c.slug = p.category_slug
                  WHERE o.barcode IN (
-                   SELECT s.barcode FROM tmp_price_stage s
-                    WHERE (SELECT COUNT(*) FROM product_name_observations o2 WHERE o2.barcode = s.barcode) > 1
+                   SELECT d.barcode FROM tmp_obs_diff d
+                    WHERE (SELECT COUNT(*) FROM product_name_observations o2 WHERE o2.barcode = d.barcode) > 1
                  );
                 """
             )
@@ -373,35 +468,62 @@ def ingest_price_full_file(
                     }
                 )
                 prod_extra[bc] = (mfg, brd, cat_he)
-            for bc, obs_list in multi_obs.items():
-                resolved = resolve_product_canonical(obs_list)
-                mfg, brd, cat_he = prod_extra[bc]
-                dname = str(resolved["display_name"] or bc)[:255]
-                stext = normalize_search_text(dname, mfg, brd, cat_he)
+
+            if multi_obs:
                 cur.execute(
                     """
-                    UPDATE products
-                       SET display_name = %s,
-                           search_text = %s,
-                           normalized_amount = %s,
-                           normalized_unit = %s,
-                           pack_count = %s,
-                           size_source = %s,
-                           size_conflict = %s,
+                    CREATE TEMP TABLE tmp_resolved_products (
+                      barcode VARCHAR(20) NOT NULL,
+                      display_name VARCHAR(255) NOT NULL,
+                      search_text TEXT NOT NULL,
+                      normalized_amount NUMERIC(10,2),
+                      normalized_unit VARCHAR(10),
+                      pack_count INT NOT NULL,
+                      size_source VARCHAR(20) NOT NULL,
+                      size_conflict BOOLEAN NOT NULL
+                    ) ON COMMIT DROP;
+                    """
+                )
+                with cur.copy(
+                    """
+                    COPY tmp_resolved_products (
+                      barcode, display_name, search_text, normalized_amount,
+                      normalized_unit, pack_count, size_source, size_conflict
+                    ) FROM STDIN
+                    """
+                ) as copy_res:
+                    for bc, obs_list in multi_obs.items():
+                        resolved = resolve_product_canonical(obs_list)
+                        mfg, brd, cat_he = prod_extra[bc]
+                        dname = str(resolved["display_name"] or bc)[:255]
+                        stext = normalize_search_text(dname, mfg, brd, cat_he)
+                        copy_res.write_row(
+                            (
+                                bc,
+                                dname,
+                                stext,
+                                resolved["normalized_amount"],
+                                resolved["normalized_unit"],
+                                resolved["pack_count"],
+                                resolved["size_source"],
+                                resolved["size_conflict"],
+                            )
+                        )
+                cur.execute(
+                    """
+                    UPDATE products p
+                       SET display_name = r.display_name,
+                           search_text = r.search_text,
+                           normalized_amount = r.normalized_amount,
+                           normalized_unit = r.normalized_unit,
+                           pack_count = r.pack_count,
+                           size_source = r.size_source,
+                           size_conflict = r.size_conflict,
                            updated_at = %s
-                     WHERE barcode = %s;
+                      FROM tmp_resolved_products r
+                     WHERE p.barcode = r.barcode;
                     """,
-                    (
-                        dname,
-                        stext,
-                        resolved["normalized_amount"],
-                        resolved["normalized_unit"],
-                        resolved["pack_count"],
-                        resolved["size_source"],
-                        resolved["size_conflict"],
-                        seen_at,
-                        bc,
-                    ),
+                    (seen_at,),
                 )
 
             # 4. Append price_history ONLY when actual price changed (SPEC Section 5.2)
@@ -437,14 +559,20 @@ def ingest_price_full_file(
                 """
                 INSERT INTO ingestion_files
                   (chain_id, file_name, file_type, file_published_at, file_hash, status,
-                   rows_read, rows_loaded, rows_rejected, invalid_ean13_check_count)
-                VALUES (%s, %s, 'PriceFull', %s, %s, 'SUCCESS', %s, %s, %s, %s)
+                   rows_read, rows_loaded, rows_rejected, invalid_ean13_check_count,
+                   rejected_weighted_count, rejected_short_code_count,
+                   rejected_invalid_check_digit_count, rejected_nonpositive_price_count)
+                VALUES (%s, %s, 'PriceFull', %s, %s, 'SUCCESS', %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (chain_id, file_name, file_hash) DO UPDATE
                   SET status = 'SUCCESS',
                       rows_read = EXCLUDED.rows_read,
                       rows_loaded = EXCLUDED.rows_loaded,
                       rows_rejected = EXCLUDED.rows_rejected,
                       invalid_ean13_check_count = EXCLUDED.invalid_ean13_check_count,
+                      rejected_weighted_count = EXCLUDED.rejected_weighted_count,
+                      rejected_short_code_count = EXCLUDED.rejected_short_code_count,
+                      rejected_invalid_check_digit_count = EXCLUDED.rejected_invalid_check_digit_count,
+                      rejected_nonpositive_price_count = EXCLUDED.rejected_nonpositive_price_count,
                       processed_at = NOW();
                 """,
                 (
@@ -456,6 +584,10 @@ def ingest_price_full_file(
                     parsed.rows_loaded,
                     parsed.rows_rejected,
                     parsed.invalid_ean13_check_count,
+                    parsed.rejected_weighted_count,
+                    parsed.rejected_short_code_count,
+                    parsed.rejected_invalid_check_digit_count,
+                    parsed.rejected_nonpositive_price_count,
                 ),
             )
         conn.commit()
@@ -468,6 +600,10 @@ def ingest_price_full_file(
             rows_loaded=parsed.rows_loaded,
             rows_rejected=parsed.rows_rejected,
             invalid_ean13_check_count=parsed.invalid_ean13_check_count,
+            rejected_weighted_count=parsed.rejected_weighted_count,
+            rejected_short_code_count=parsed.rejected_short_code_count,
+            rejected_invalid_check_digit_count=parsed.rejected_invalid_check_digit_count,
+            rejected_nonpositive_price_count=parsed.rejected_nonpositive_price_count,
             price_changes_logged=price_changes,
         )
     except Exception as exc:  # noqa: BLE001
@@ -486,3 +622,168 @@ def ingest_price_full_file(
             )
         conn.commit()
         return IngestionOutcome(chain_id, file_name, "PriceFull", "FAILED", error_summary=err)
+
+
+def ingest_promo_full_file(
+    conn: psycopg.Connection,
+    file_path: Path,
+    chain_id: str,
+) -> IngestionOutcome:
+    """Ingest a PromoFull XML file for a tracked store using bulk COPY into a staging temp table."""
+    file_name = file_path.name
+    file_hash = sha256_file(file_path)
+    if _already_ingested(conn, chain_id, file_name, file_hash):
+        return IngestionOutcome(chain_id, file_name, "PromoFull", "SKIPPED_DUPLICATE")
+
+    published_at = parse_filename_published_at(file_name)
+    seen_at = dt.datetime.now(dt.timezone.utc)
+
+    fb_sub, fb_store = "1", "0"
+    m_fn = _FNAME_STORE_RE.match(file_name)
+    if m_fn:
+        fb_sub = normalize_store_code(m_fn.group(2))
+        fb_store = normalize_store_code(m_fn.group(3))
+
+    try:
+        parsed = parse_promo_full_xml(
+            file_path,
+            fallback_chain_id=chain_id,
+            fallback_sub_chain_id=fb_sub,
+            fallback_store_code=fb_store,
+        )
+        effective_chain = parsed.chain_id or chain_id
+
+        with conn.cursor() as cur:
+            store_id = _resolve_tracked_store_id(
+                cur, effective_chain, parsed.sub_chain_id, parsed.store_code
+            )
+            if store_id is None:
+                return IngestionOutcome(
+                    chain_id=effective_chain,
+                    file_name=file_name,
+                    file_type="PromoFull",
+                    status="SKIPPED_UNTRACKED_STORE",
+                    rows_read=parsed.rows_read,
+                    rows_rejected=parsed.rows_rejected,
+                    rejected_weighted_count=parsed.rejected_weighted_count,
+                    rejected_short_code_count=parsed.rejected_short_code_count,
+                    rejected_invalid_check_digit_count=parsed.rejected_invalid_check_digit_count,
+                    rejected_nonpositive_price_count=parsed.rejected_nonpositive_price_count,
+                )
+
+            cur.execute(
+                """
+                CREATE TEMP TABLE tmp_promo_stage (
+                  barcode VARCHAR(20) NOT NULL,
+                  promo_id VARCHAR(50) NOT NULL,
+                  club_id VARCHAR(100) NOT NULL,
+                  description TEXT,
+                  ends_at TIMESTAMPTZ
+                ) ON COMMIT DROP;
+                """
+            )
+            with cur.copy(
+                """
+                COPY tmp_promo_stage (barcode, promo_id, club_id, description, ends_at)
+                FROM STDIN
+                """
+            ) as copy:
+                for pf in parsed.flags.values():
+                    copy.write_row(
+                        (pf.barcode, pf.promo_id, pf.club_id, pf.description, pf.ends_at)
+                    )
+
+            # Remove promos for this store that are no longer present in PromoFull or upsert active ones
+            cur.execute(
+                """
+                DELETE FROM store_promo_flags spf
+                 WHERE spf.store_id = %s
+                   AND NOT EXISTS (
+                     SELECT 1 FROM tmp_promo_stage t
+                      WHERE t.barcode = spf.barcode AND t.promo_id = spf.promo_id
+                   );
+                """,
+                (store_id,),
+            )
+            cur.execute(
+                """
+                INSERT INTO store_promo_flags (
+                  store_id, barcode, promo_id, club_id, description, ends_at, last_seen_at
+                )
+                SELECT %s, barcode, promo_id, club_id, description, ends_at, %s
+                  FROM tmp_promo_stage
+                ON CONFLICT (store_id, barcode, promo_id) DO UPDATE
+                  SET club_id = EXCLUDED.club_id,
+                      description = EXCLUDED.description,
+                      ends_at = EXCLUDED.ends_at,
+                      last_seen_at = EXCLUDED.last_seen_at;
+                """,
+                (store_id, seen_at),
+            )
+
+            cur.execute(
+                """
+                INSERT INTO ingestion_files
+                  (chain_id, file_name, file_type, file_published_at, file_hash, status,
+                   rows_read, rows_loaded, rows_rejected, invalid_ean13_check_count,
+                   rejected_weighted_count, rejected_short_code_count,
+                   rejected_invalid_check_digit_count, rejected_nonpositive_price_count)
+                VALUES (%s, %s, 'PromoFull', %s, %s, 'SUCCESS', %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (chain_id, file_name, file_hash) DO UPDATE
+                  SET status = 'SUCCESS',
+                      rows_read = EXCLUDED.rows_read,
+                      rows_loaded = EXCLUDED.rows_loaded,
+                      rows_rejected = EXCLUDED.rows_rejected,
+                      invalid_ean13_check_count = EXCLUDED.invalid_ean13_check_count,
+                      rejected_weighted_count = EXCLUDED.rejected_weighted_count,
+                      rejected_short_code_count = EXCLUDED.rejected_short_code_count,
+                      rejected_invalid_check_digit_count = EXCLUDED.rejected_invalid_check_digit_count,
+                      rejected_nonpositive_price_count = EXCLUDED.rejected_nonpositive_price_count,
+                      processed_at = NOW();
+                """,
+                (
+                    effective_chain,
+                    file_name,
+                    published_at,
+                    file_hash,
+                    parsed.rows_read,
+                    parsed.rows_loaded,
+                    parsed.rows_rejected,
+                    parsed.invalid_ean13_check_count,
+                    parsed.rejected_weighted_count,
+                    parsed.rejected_short_code_count,
+                    parsed.rejected_invalid_check_digit_count,
+                    parsed.rejected_nonpositive_price_count,
+                ),
+            )
+        conn.commit()
+        return IngestionOutcome(
+            chain_id=effective_chain,
+            file_name=file_name,
+            file_type="PromoFull",
+            status="SUCCESS",
+            rows_read=parsed.rows_read,
+            rows_loaded=parsed.rows_loaded,
+            rows_rejected=parsed.rows_rejected,
+            invalid_ean13_check_count=parsed.invalid_ean13_check_count,
+            rejected_weighted_count=parsed.rejected_weighted_count,
+            rejected_short_code_count=parsed.rejected_short_code_count,
+            rejected_invalid_check_digit_count=parsed.rejected_invalid_check_digit_count,
+            rejected_nonpositive_price_count=parsed.rejected_nonpositive_price_count,
+        )
+    except Exception as exc:  # noqa: BLE001
+        conn.rollback()
+        err = f"{type(exc).__name__}: {exc}"
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO ingestion_files
+                  (chain_id, file_name, file_type, file_published_at, file_hash, status, error_summary)
+                VALUES (%s, %s, 'PromoFull', %s, %s, 'FAILED', %s)
+                ON CONFLICT (chain_id, file_name, file_hash) DO UPDATE
+                  SET status = 'FAILED', error_summary = EXCLUDED.error_summary, processed_at = NOW();
+                """,
+                (chain_id, file_name, published_at, file_hash, err[:1000]),
+            )
+        conn.commit()
+        return IngestionOutcome(chain_id, file_name, "PromoFull", "FAILED", error_summary=err)

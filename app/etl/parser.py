@@ -13,6 +13,7 @@ from pathlib import Path
 from lxml import etree
 
 from app.etl.normalize import (
+    CHAIN_ID_TO_NAME_HE,
     extract_package_size,
     normalize_barcode,
     normalize_store_code,
@@ -33,6 +34,7 @@ class StoreRecord:
     city: str | None
     city_code_raw: str | None
     zip_code: str | None
+    sub_chain_name: str | None = None
 
 
 @dataclass
@@ -61,6 +63,10 @@ class ParsedPriceFile:
     rows_loaded: int = 0
     rows_rejected: int = 0
     invalid_ean13_check_count: int = 0
+    rejected_weighted_count: int = 0
+    rejected_short_code_count: int = 0
+    rejected_invalid_check_digit_count: int = 0
+    rejected_nonpositive_price_count: int = 0
     items: dict[str, ParsedPriceItem] = field(default_factory=dict)
     recover_errors: int = 0
 
@@ -82,7 +88,13 @@ class ParsedPromoFile:
     rows_read: int = 0
     rows_loaded: int = 0
     rows_rejected: int = 0
+    invalid_ean13_check_count: int = 0
+    rejected_weighted_count: int = 0
+    rejected_short_code_count: int = 0
+    rejected_invalid_check_digit_count: int = 0
+    rejected_nonpositive_price_count: int = 0
     flags: dict[tuple[str, str], ParsedPromoFlag] = field(default_factory=dict)
+    recover_errors: int = 0
 
 
 def load_cbs_localities(csv_path: Path | None) -> dict[str, str]:
@@ -145,6 +157,39 @@ def _ci_children(elem: etree._Element) -> dict[str, str]:
     return out
 
 
+def _infer_city_when_zero(chain_id: str, name: str, address_raw: str | None) -> str | None:
+    """Infer target locality when chain (e.g. Yohananof) publishes <City>0</City>."""
+    if chain_id != "7290803800003":
+        return None
+    txt = f"{name} {address_raw or ''}"
+    if "חולון" in txt:
+        return "חולון"
+    if "בת ים" in txt or "בת-ים" in txt:
+        return "בת ים"
+    if any(k in txt for k in ("ראשלצ", 'ראשל"צ', "ראשון לציון", "קניון הבאר")):
+        return "ראשון לציון"
+    if "אזור" in txt and "אזור התעשיה" not in txt and "אזור תעשיה" not in txt:
+        return "אזור"
+    if any(k in txt for k in ("תל אביב", 'ת"א', "יד אליהו", "יפו")):
+        return "תל אביב-יפו"
+    return None
+
+
+def _resolve_sub_chain_name(
+    raw_sub_name: str | None,
+    raw_chain_name: str | None,
+    chain_id: str,
+) -> str | None:
+    cand = (raw_sub_name or "").strip()
+    if cand and not cand.isdigit():
+        return cand[:100]
+    c_name = (raw_chain_name or "").strip()
+    if c_name and not c_name.isdigit():
+        return c_name[:100]
+    fb = CHAIN_ID_TO_NAME_HE.get(chain_id)
+    return fb[:100] if fb else None
+
+
 def parse_stores_xml(
     file_path: Path,
     cbs_map: dict[str, str] | None = None,
@@ -164,24 +209,35 @@ def parse_stores_xml(
 
     root_fields = _ci_children(root)
     chain_id = root_fields.get("chainid") or fallback_chain_id or ""
+    root_chain_name = root_fields.get("chainname")
 
     records: list[StoreRecord] = []
-    # Check SubChain hierarchy first; fall back to direct Store elements if flat
     subchains = [el for el in root.iter() if isinstance(el.tag, str) and el.tag.lower() == "subchain"]
     if subchains:
         for sc in subchains:
             sc_fields = _ci_children(sc)
             sub_id = normalize_store_code(sc_fields.get("subchainid") or "1")
+            sc_name_raw = sc_fields.get("subchainname")
             for st in sc.iter():
                 if isinstance(st.tag, str) and st.tag.lower() == "store" and len(st) >= 2:
                     st_f = _ci_children(st)
-                    records.append(_build_store_record(chain_id, sub_id, st_f, cbs))
+                    sub_name = _resolve_sub_chain_name(
+                        sc_name_raw or st_f.get("subchainname"), root_chain_name, chain_id
+                    )
+                    records.append(_build_store_record(chain_id, sub_id, sub_name, st_f, cbs))
     else:
         for st in root.iter():
             if isinstance(st.tag, str) and st.tag.lower() == "store" and len(st) >= 2:
                 st_f = _ci_children(st)
-                sub_id = normalize_store_code(st_f.get("subchainid") or root_fields.get("subchainid") or "1")
-                records.append(_build_store_record(chain_id, sub_id, st_f, cbs))
+                sub_id = normalize_store_code(
+                    st_f.get("subchainid") or root_fields.get("subchainid") or "1"
+                )
+                sub_name = _resolve_sub_chain_name(
+                    st_f.get("subchainname") or root_fields.get("subchainname"),
+                    root_chain_name,
+                    chain_id,
+                )
+                records.append(_build_store_record(chain_id, sub_id, sub_name, st_f, cbs))
 
     return records
 
@@ -189,6 +245,7 @@ def parse_stores_xml(
 def _build_store_record(
     chain_id: str,
     sub_chain_id: str,
+    sub_chain_name: str | None,
     st_f: dict[str, str],
     cbs: dict[str, str],
 ) -> StoreRecord:
@@ -208,6 +265,8 @@ def _build_store_record(
             city_resolved = cbs.get(norm_c) if norm_c != "0" else None
         else:
             city_resolved = city_raw
+    if city_resolved is None:
+        city_resolved = _infer_city_when_zero(chain_id, name, addr_clean)
 
     zip_code = st_f.get("zipcode") or None
     return StoreRecord(
@@ -219,6 +278,7 @@ def _build_store_record(
         city=city_resolved,
         city_code_raw=city_raw,
         zip_code=zip_code,
+        sub_chain_name=sub_chain_name,
     )
 
 
@@ -241,6 +301,10 @@ def parse_price_full_xml(
     rows_read = 0
     rows_rejected = 0
     invalid_ean13_count = 0
+    rej_weighted = 0
+    rej_short = 0
+    rej_invalid_cd = 0
+    rej_nonpos_price = 0
     items: dict[str, ParsedPriceItem] = {}
 
     ctx = etree.iterparse(
@@ -254,7 +318,9 @@ def parse_price_full_xml(
             continue
         tag_low = elem.tag.lower()
         if tag_low == "chainid" and elem.getparent() is not None and elem.getparent().getparent() is None:
-            chain_id = (elem.text or "").strip() or chain_id
+            txt = (elem.text or "").strip()
+            if txt and txt.lstrip("0"):
+                chain_id = txt
         elif tag_low == "subchainid" and elem.getparent() is not None and elem.getparent().getparent() is None:
             sub_chain_id = normalize_store_code(elem.text)
         elif tag_low == "storeid" and elem.getparent() is not None and elem.getparent().getparent() is None:
@@ -265,6 +331,12 @@ def parse_price_full_xml(
             bc = normalize_barcode(f.get("itemcode"), f.get("bisweighted"))
             if bc.barcode is None:
                 rows_rejected += 1
+                if bc.rejected_reason == "weighted":
+                    rej_weighted += 1
+                elif bc.rejected_reason == "invalid_check_digit":
+                    rej_invalid_cd += 1
+                else:
+                    rej_short += 1
                 elem.clear()
                 continue
 
@@ -273,10 +345,12 @@ def parse_price_full_xml(
                 price_val = Decimal(price_str)
             except InvalidOperation:
                 rows_rejected += 1
+                rej_nonpos_price += 1
                 elem.clear()
                 continue
             if price_val <= 0:
                 rows_rejected += 1
+                rej_nonpos_price += 1
                 elem.clear()
                 continue
 
@@ -328,6 +402,10 @@ def parse_price_full_xml(
         rows_loaded=len(items),
         rows_rejected=rows_rejected,
         invalid_ean13_check_count=invalid_ean13_count,
+        rejected_weighted_count=rej_weighted,
+        rejected_short_code_count=rej_short,
+        rejected_invalid_check_digit_count=rej_invalid_cd,
+        rejected_nonpositive_price_count=rej_nonpos_price,
         items=items,
         recover_errors=recover_errs,
     )
@@ -346,63 +424,100 @@ def parse_promo_full_xml(
     fallback_sub_chain_id: str = "1",
     fallback_store_code: str = "0",
 ) -> ParsedPromoFile:
-    """Parse PromoFull supporting both current Groups/Group/PromotionItems/PromotionItem and legacy PromotionItems/Item."""
+    """Stream-parse PromoFull XML supporting both current Groups/Group/PromotionItems/PromotionItem and legacy PromotionItems/Item."""
     raw = decompress_raw_bytes(file_path.read_bytes())
     utf8_bytes = decode_xml_to_utf8_bytes(raw)
-    parser = etree.XMLParser(recover=True, huge_tree=True)
-    root = etree.fromstring(utf8_bytes, parser)
-    if root is None:
+    if not utf8_bytes.strip():
         raise ValueError(f"Empty PromoFull XML: {file_path}")
 
-    hdr = _ci_children(root)
-    chain_id = hdr.get("chainid") or fallback_chain_id
-    sub_chain_id = normalize_store_code(hdr.get("subchainid") or fallback_sub_chain_id)
-    store_code = normalize_store_code(hdr.get("storeid") or fallback_store_code)
+    chain_id = fallback_chain_id
+    sub_chain_id = fallback_sub_chain_id
+    store_code = fallback_store_code
 
     flags: dict[tuple[str, str], ParsedPromoFlag] = {}
     rows_read = 0
     rows_rejected = 0
+    invalid_ean13_count = 0
+    rej_weighted = 0
+    rej_short = 0
+    rej_invalid_cd = 0
 
-    for promo in root.iter():
-        if not (isinstance(promo.tag, str) and promo.tag.lower() == "promotion"):
+    ctx = etree.iterparse(
+        io.BytesIO(utf8_bytes),
+        events=("end",),
+        recover=True,
+        huge_tree=True,
+    )
+    for _, elem in ctx:
+        if not isinstance(elem.tag, str):
             continue
-        pf = _ci_children(promo)
-        promo_id = (pf.get("promotionid") or "").strip()[:50]
-        if not promo_id:
-            continue
-        desc = pf.get("promotiondescription") or None
-        end_raw = pf.get("promotionenddatetime")
-        if not end_raw and pf.get("promotionenddate"):
-            end_hr = pf.get("promotionendhour") or "23:59:00"
-            end_raw = f"{pf['promotionenddate']} {end_hr}"
-        ends_at = parse_israel_timestamp(end_raw)
+        tag_low = elem.tag.lower()
+        if tag_low == "chainid" and elem.getparent() is not None and elem.getparent().getparent() is None:
+            txt = (elem.text or "").strip()
+            if txt and txt.lstrip("0"):
+                chain_id = txt
+        elif tag_low == "subchainid" and elem.getparent() is not None and elem.getparent().getparent() is None:
+            sub_chain_id = normalize_store_code(elem.text)
+        elif tag_low == "storeid" and elem.getparent() is not None and elem.getparent().getparent() is None:
+            store_code = normalize_store_code(elem.text)
+        elif tag_low == "promotion":
+            pf = _ci_children(elem)
+            promo_id = (pf.get("promotionid") or "").strip()[:50]
+            if promo_id:
+                desc = pf.get("promotiondescription") or None
+                end_raw = pf.get("promotionenddatetime")
+                if not end_raw and pf.get("promotionenddate"):
+                    end_hr = pf.get("promotionendhour") or "23:59:00"
+                    end_raw = f"{pf['promotionenddate']} {end_hr}"
+                ends_at = parse_israel_timestamp(end_raw)
 
-        club_raw = pf.get("clubid")
-        if not club_raw:
-            clubs_el = [c for c in promo.iter() if isinstance(c.tag, str) and c.tag.lower() == "clubid"]
-            club_raw = (clubs_el[0].text or "").strip() if clubs_el else "0"
-        club_id = normalize_club_id(club_raw)
+                club_vals: list[str] = []
+                if pf.get("clubid"):
+                    club_vals.append(normalize_club_id(pf["clubid"]))
+                else:
+                    for c_el in elem.iter():
+                        if isinstance(c_el.tag, str) and c_el.tag.lower() == "clubid" and (c_el.text or "").strip():
+                            club_vals.append(normalize_club_id(c_el.text))
+                if not club_vals or "0" in club_vals:
+                    club_id = "0"
+                else:
+                    club_id = club_vals[0]
 
-        # Collect item elements under both schemas
-        item_elems = promo.findall("./Groups/Group/PromotionItems/PromotionItem")
-        if not item_elems:
-            item_elems = promo.findall("./PromotionItems/Item")
+                item_elems = [
+                    it
+                    for it in elem.iter()
+                    if isinstance(it.tag, str)
+                    and it.tag.lower() in ("promotionitem", "item")
+                    and it.getparent() is not None
+                    and isinstance(it.getparent().tag, str)
+                    and it.getparent().tag.lower() == "promotionitems"
+                ]
+                for it in item_elems:
+                    rows_read += 1
+                    it_f = _ci_children(it)
+                    bc = normalize_barcode(it_f.get("itemcode"), it_f.get("bisweighted") or "0")
+                    if bc.barcode is None:
+                        rows_rejected += 1
+                        if bc.rejected_reason == "weighted":
+                            rej_weighted += 1
+                        elif bc.rejected_reason == "invalid_check_digit":
+                            rej_invalid_cd += 1
+                        else:
+                            rej_short += 1
+                        continue
+                    if bc.invalid_ean13_check:
+                        invalid_ean13_count += 1
+                    flags[(bc.barcode, promo_id)] = ParsedPromoFlag(
+                        barcode=bc.barcode,
+                        promo_id=promo_id,
+                        club_id=club_id,
+                        description=desc,
+                        ends_at=ends_at,
+                    )
 
-        for it in item_elems:
-            rows_read += 1
-            it_f = _ci_children(it)
-            bc = normalize_barcode(it_f.get("itemcode"), it_f.get("bisweighted") or "0")
-            if bc.barcode is None or bc.barcode == "0000000000000":
-                rows_rejected += 1
-                continue
-            flags[(bc.barcode, promo_id)] = ParsedPromoFlag(
-                barcode=bc.barcode,
-                promo_id=promo_id,
-                club_id=club_id,
-                description=desc,
-                ends_at=ends_at,
-            )
+            elem.clear()
 
+    recover_errs = len(ctx.error_log)
     return ParsedPromoFile(
         chain_id=chain_id,
         sub_chain_id=sub_chain_id,
@@ -410,5 +525,11 @@ def parse_promo_full_xml(
         rows_read=rows_read,
         rows_loaded=len(flags),
         rows_rejected=rows_rejected,
+        invalid_ean13_check_count=invalid_ean13_count,
+        rejected_weighted_count=rej_weighted,
+        rejected_short_code_count=rej_short,
+        rejected_invalid_check_digit_count=rej_invalid_cd,
+        rejected_nonpositive_price_count=0,
         flags=flags,
+        recover_errors=recover_errs,
     )
