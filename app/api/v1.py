@@ -15,12 +15,11 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.db import get_db, get_psycopg_conn
 from app.etl.images import (
-    MAX_IMAGE_BYTES,
-    MIN_IMAGE_BYTES,
     cache_product_images_to_disk,
     detect_image_media_type,
     ensure_local_image_file,
     get_barcode_fetch_lock,
+    has_local_image_file,
     is_valid_barcode_key,
     local_image_disk_path,
     local_image_rel_url,
@@ -36,6 +35,7 @@ from app.schemas import (
     ProductSearchResponse,
     ResolveImagesRequest,
     ResolveImagesResponse,
+    StoreFreshnessOut,
     StorePriceOfferOut,
     StorePromoItemOut,
     SystemFreshnessResponse,
@@ -56,13 +56,7 @@ def _escape_sql_like(value: str) -> str:
 def _warm_unchecked_images_bg(raw_dir: Path, barcodes: list[str]) -> None:
     try:
         with get_psycopg_conn() as conn:
-            cache_product_images_to_disk(
-                conn,
-                raw_dir,
-                barcodes,
-                max_workers=2,
-                per_request_delay=0.05,
-            )
+            cache_product_images_to_disk(conn, raw_dir, barcodes)
     except Exception:  # noqa: BLE001
         logger.warning("Background image warm-up failed for %d barcodes", len(barcodes), exc_info=True)
     finally:
@@ -159,31 +153,33 @@ def get_nearby_stores(
                    s.address_raw,
                    s.city,
                    s.match_quality,
-                   ROUND((ST_Distance(
-                     s.location,
-                     ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography
-                   ) / 1000.0)::numeric, 2) AS distance_km,
-                   s.last_synced_at
-              FROM stores s
-              JOIN chains c ON c.chain_id = s.chain_id
-             WHERE s.is_tracked = TRUE
-               AND c.is_active = TRUE
-               AND s.location IS NOT NULL
-               AND ST_DWithin(
-                     s.location,
-                     ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography,
-                     :radius_m
-                   )
-             ORDER BY distance_km ASC, s.id ASC
-             LIMIT 60;
-            """
-        ),
-        {"lat": eff_lat, "lng": eff_lng, "radius_m": radius_km * 1000.0},
-    ).mappings()
+                    ROUND((ST_Distance(
+                      s.location,
+                      ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography
+                    ) / 1000.0)::numeric, 2) AS distance_km,
+                    s.last_synced_at,
+                    s.last_file_published_at
+               FROM stores s
+               JOIN chains c ON c.chain_id = s.chain_id
+              WHERE s.is_tracked = TRUE
+                AND c.is_active = TRUE
+                AND s.location IS NOT NULL
+                AND ST_DWithin(
+                      s.location,
+                      ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography,
+                      :radius_m
+                    )
+              ORDER BY distance_km ASC, s.id ASC
+              LIMIT 60;
+             """
+         ),
+         {"lat": eff_lat, "lng": eff_lng, "radius_m": radius_km * 1000.0},
+     ).mappings()
 
     result: list[NearbyStoreOut] = []
     for r in rows:
         synced = r["last_synced_at"]
+        pub_at = r["last_file_published_at"]
         result.append(
             NearbyStoreOut(
                 store_id=r["store_id"],
@@ -198,7 +194,8 @@ def get_nearby_stores(
                 match_quality=r["match_quality"],
                 distance_km=float(r["distance_km"]) if r["distance_km"] is not None else None,
                 last_synced_at=synced,
-                stale=_is_chain_stale(synced, now_utc),
+                last_file_published_at=pub_at,
+                stale=_is_chain_stale(pub_at, now_utc),
             )
         )
     return result
@@ -228,6 +225,7 @@ def _fetch_prices_for_barcodes(
     sql = """
         SELECT v.barcode,
                v.size_conflict,
+               v.price_ratio_suspect,
                s.id AS store_id,
                s.chain_id,
                c.name_he AS chain_name_he,
@@ -238,6 +236,7 @@ def _fetch_prices_for_barcodes(
                s.address_raw,
                s.city,
                s.match_quality,
+               s.last_file_published_at,
                CASE WHEN :has_geo AND s.location IS NOT NULL THEN
                  ROUND((ST_Distance(
                    s.location,
@@ -323,7 +322,8 @@ def _fetch_prices_for_barcodes(
     by_bc: dict[str, list[StorePriceOfferOut]] = {}
     for r in rows:
         seen = r["last_seen_at"]
-        is_conflict = bool(r["size_conflict"])
+        pub_at = r["last_file_published_at"]
+        hide_unit_price = bool(r["size_conflict"]) or bool(r["price_ratio_suspect"])
         promos = promos_by_pair.get((int(r["store_id"]), str(r["barcode"])), [])
         general_promos = [p for p in promos if not p.is_club_only]
         club_promos = [p for p in promos if p.is_club_only]
@@ -340,15 +340,15 @@ def _fetch_prices_for_barcodes(
             match_quality=r["match_quality"],
             distance_km=float(r["distance_km"]) if r["distance_km"] is not None else None,
             price=Decimal(str(r["price"])),
-            # Suppress misleading unit price when chains disagree on package size (SPEC Section 5.3)
+            # Suppress misleading unit price on size_conflict or cross-chain price_ratio_suspect
             price_per_100=(
                 Decimal(str(r["price_per_100"]))
-                if (r["price_per_100"] is not None and not is_conflict)
+                if (r["price_per_100"] is not None and not hide_unit_price)
                 else None
             ),
             price_per_unit=(
                 Decimal(str(r["price_per_unit"]))
-                if (r["price_per_unit"] is not None and not is_conflict)
+                if (r["price_per_unit"] is not None and not hide_unit_price)
                 else None
             ),
             last_seen_at=seen,
@@ -356,10 +356,65 @@ def _fetch_prices_for_barcodes(
             has_club_promo=bool(club_promos),
             promo_description=general_promos[0].description if general_promos else (club_promos[0].description if club_promos else None),
             promotions=promos,
-            stale=_is_chain_stale(seen, now_utc),
+            stale=_is_chain_stale(pub_at or seen, now_utc),
         )
         by_bc.setdefault(r["barcode"], []).append(offer)
     return by_bc
+
+
+def select_category_candidates(
+    db: Session,
+    category_slug: str,
+    target_unit: str,
+    store_ids: list[int] | None = None,
+) -> list[dict[str, object]]:
+    """Select eligible CATEGORY ranking candidates per SPEC Section 7 & M2.1.
+
+    Excludes `classification_status = 'NEEDS_REVIEW'`, `size_conflict = TRUE`,
+    and `price_ratio_suspect = TRUE`.
+    """
+    if target_unit not in ("g", "ml", "unit"):
+        raise ValueError(f"Unsupported target_unit: {target_unit}")
+
+    unit_filter = (
+        "v.normalized_unit = :target_unit AND v.normalized_amount IS NOT NULL AND v.normalized_amount > 0"
+        if target_unit in ("g", "ml")
+        else "v.pack_count >= 1"
+    )
+    sort_col = "v.price_per_100" if target_unit in ("g", "ml") else "v.price_per_unit"
+    store_filter = "AND v.store_id = ANY(:store_ids)" if store_ids is not None else ""
+    params: dict[str, object] = {"category_slug": category_slug, "target_unit": target_unit}
+    if store_ids is not None:
+        params["store_ids"] = store_ids
+
+    rows = db.execute(
+        text(
+            f"""
+            SELECT v.store_id,
+                   v.barcode,
+                   v.price,
+                   v.normalized_amount,
+                   v.normalized_unit,
+                   v.pack_count,
+                   ROUND(v.price_per_100::numeric, 4) AS price_per_100,
+                   ROUND(v.price_per_unit::numeric, 4) AS price_per_unit
+              FROM v_current_prices v
+              JOIN stores s ON s.id = v.store_id
+              JOIN chains c ON c.chain_id = s.chain_id
+             WHERE v.category_slug = :category_slug
+               AND v.classification_status <> 'NEEDS_REVIEW'
+               AND v.size_conflict = FALSE
+               AND v.price_ratio_suspect = FALSE
+               AND s.is_tracked = TRUE
+               AND c.is_active = TRUE
+               AND ({unit_filter})
+               {store_filter}
+             ORDER BY {sort_col} ASC, v.price ASC, v.barcode ASC;
+            """
+        ),
+        params,
+    ).mappings()
+    return [dict(r) for r in rows]
 
 
 @router.get("/products/search", response_model=ProductSearchResponse)
@@ -411,6 +466,7 @@ def search_products(
                    p.normalized_unit,
                    p.pack_count,
                    p.size_conflict,
+                   p.price_ratio_suspect,
                    similarity(p.search_text, :norm_q) AS sim_score,
                    (
                      CASE
@@ -468,24 +524,29 @@ def search_products(
 
     barcodes = [r["barcode"] for r in prod_rows]
     prices_map = _fetch_prices_for_barcodes(db, barcodes, lat=eff_lat, lng=eff_lng, radius_km=radius_km)
+    raw_dir = get_settings().raw_dir
 
     items_out: list[ProductSearchItemOut] = []
     for r in prod_rows:
-        offers = prices_map.get(r["barcode"], [])
+        bc = str(r["barcode"])
+        has_local = has_local_image_file(raw_dir, bc)
+        offers = prices_map.get(bc, [])
         prices_vals = [o.price for o in offers]
         items_out.append(
             ProductSearchItemOut(
-                barcode=r["barcode"],
+                barcode=bc,
                 display_name=r["display_name"],
                 manufacturer=r["manufacturer"],
                 brand=r["brand"],
-                image_url=r["image_url"],
+                image_url=local_image_rel_url(bc) if has_local else None,
+                has_local_image=has_local,
                 image_checked=bool(r["image_checked"]),
                 category_slug=r["category_slug"],
                 normalized_amount=r["normalized_amount"],
                 normalized_unit=r["normalized_unit"],
                 pack_count=r["pack_count"],
                 size_conflict=bool(r["size_conflict"]),
+                price_ratio_suspect=bool(r["price_ratio_suspect"]),
                 similarity_score=round(float(r["sim_score"] or 0.0), 4),
                 min_price=min(prices_vals) if prices_vals else None,
                 max_price=max(prices_vals) if prices_vals else None,
@@ -507,18 +568,20 @@ def resolve_product_images_endpoint(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ) -> ResolveImagesResponse:
+    settings = get_settings()
+    fetch_enabled = settings.image_fetch_enabled
     clean_bcs = [
         b
         for b in dict.fromkeys(b.strip() for b in body.barcodes if b and b.strip())
         if is_valid_barcode_key(b)
     ][:40]
     if not clean_bcs:
-        return ResolveImagesResponse(images={})
+        return ResolveImagesResponse(fetch_enabled=fetch_enabled, images={})
 
     rows = db.execute(
         text(
             """
-            SELECT barcode, image_url, image_checked_at
+            SELECT barcode, image_checked_at
               FROM products
              WHERE barcode = ANY(:bcs);
             """
@@ -526,32 +589,31 @@ def resolve_product_images_endpoint(
         {"bcs": clean_bcs},
     ).mappings().all()
 
-    raw_dir = get_settings().raw_dir
+    raw_dir = settings.raw_dir
     images_out: dict[str, str | None] = {}
     unchecked: list[str] = []
     for r in rows:
         bc = str(r["barcode"])
-        disk_path = local_image_disk_path(raw_dir, bc)
-        if disk_path.is_file() and MIN_IMAGE_BYTES <= disk_path.stat().st_size <= MAX_IMAGE_BYTES:
+        if has_local_image_file(raw_dir, bc):
             images_out[bc] = local_image_rel_url(bc)
         else:
-            images_out[bc] = r["image_url"]
-            if r["image_checked_at"] is None:
+            images_out[bc] = None
+            if fetch_enabled and r["image_checked_at"] is None:
                 unchecked.append(bc)
 
-    if unchecked:
+    if fetch_enabled and unchecked:
         with _INFLIGHT_RESOLVE_LOCK:
             to_schedule = [bc for bc in unchecked if bc not in _INFLIGHT_RESOLVE_BARCODES]
             _INFLIGHT_RESOLVE_BARCODES.update(to_schedule)
         if to_schedule:
             background_tasks.add_task(_warm_unchecked_images_bg, raw_dir, to_schedule)
 
-    return ResolveImagesResponse(images=images_out)
+    return ResolveImagesResponse(fetch_enabled=fetch_enabled, images=images_out)
 
 
 @router.get("/products/{barcode}/image")
 def get_product_image(barcode: str, db: Session = Depends(get_db)) -> FileResponse:
-    """Serve product packshot from local disk cache, or fetch-once on miss for valid catalog products."""
+    """Serve cached product packshot from local disk; never makes outbound requests when IMAGE_FETCH_ENABLED is false."""
     bc = barcode.strip()
     if not is_valid_barcode_key(bc):
         raise HTTPException(status_code=404, detail="תמונה לא נמצאה")
@@ -563,10 +625,11 @@ def get_product_image(barcode: str, db: Session = Depends(get_db)) -> FileRespon
     if row is None:
         raise HTTPException(status_code=404, detail="המוצר לא נמצא")
 
-    raw_dir = get_settings().raw_dir
+    settings = get_settings()
+    raw_dir = settings.raw_dir
     disk_path = local_image_disk_path(raw_dir, bc)
 
-    if disk_path.is_file() and MIN_IMAGE_BYTES <= disk_path.stat().st_size <= MAX_IMAGE_BYTES:
+    if has_local_image_file(raw_dir, bc):
         with disk_path.open("rb") as fh:
             head = fh.read(12)
         return FileResponse(
@@ -575,11 +638,15 @@ def get_product_image(barcode: str, db: Session = Depends(get_db)) -> FileRespon
             headers={"Cache-Control": "public, max-age=604800, immutable"},
         )
 
+    # When IMAGE_FETCH_ENABLED is false, never make outbound requests and never write image_checked_at / image_url
+    if not settings.image_fetch_enabled:
+        raise HTTPException(status_code=404, detail="אין תמונה שמורה למוצר")
+
     if row["image_checked_at"] is not None and not row["image_url"]:
         raise HTTPException(status_code=404, detail="אין תמונה למוצר")
 
     with get_barcode_fetch_lock(bc):
-        if disk_path.is_file() and MIN_IMAGE_BYTES <= disk_path.stat().st_size <= MAX_IMAGE_BYTES:
+        if has_local_image_file(raw_dir, bc):
             with disk_path.open("rb") as fh:
                 head = fh.read(12)
             return FileResponse(
@@ -628,8 +695,9 @@ def get_product_prices(
     prod = db.execute(
         text(
             """
-            SELECT barcode, display_name, manufacturer, image_url, category_slug,
-                   normalized_amount, normalized_unit, pack_count, size_conflict
+            SELECT barcode, display_name, manufacturer, category_slug,
+                   normalized_amount, normalized_unit, pack_count,
+                   size_conflict, price_ratio_suspect
               FROM products
              WHERE barcode = :bc;
             """
@@ -639,28 +707,35 @@ def get_product_prices(
     if prod is None:
         raise HTTPException(status_code=404, detail="המוצר לא נמצא")
 
+    bc = str(prod["barcode"])
+    raw_dir = get_settings().raw_dir
+    has_local = has_local_image_file(raw_dir, bc)
     offers = _fetch_prices_for_barcodes(
-        db, [prod["barcode"]], lat=eff_lat, lng=eff_lng, radius_km=radius_km
-    ).get(prod["barcode"], [])
+        db, [bc], lat=eff_lat, lng=eff_lng, radius_km=radius_km
+    ).get(bc, [])
     return ProductPricesResponse(
-        barcode=prod["barcode"],
+        barcode=bc,
         display_name=prod["display_name"],
         manufacturer=prod["manufacturer"],
-        image_url=prod["image_url"],
+        image_url=local_image_rel_url(bc) if has_local else None,
+        has_local_image=has_local,
         category_slug=prod["category_slug"],
         normalized_amount=prod["normalized_amount"],
         normalized_unit=prod["normalized_unit"],
         pack_count=prod["pack_count"],
         size_conflict=bool(prod["size_conflict"]),
+        price_ratio_suspect=bool(prod["price_ratio_suspect"]),
         prices=offers,
     )
 
 
-@router.get("/system/freshness", response_model=SystemFreshnessResponse)
-def get_system_freshness(db: Session = Depends(get_db)) -> SystemFreshnessResponse:
-    now_utc = dt.datetime.now(dt.timezone.utc)
-    threshold_h = _freshness_threshold_hours(now_utc)
-    fresh_cutoff = now_utc - dt.timedelta(hours=threshold_h)
+def compute_system_freshness(
+    db: Session,
+    now_utc: dt.datetime | None = None,
+) -> SystemFreshnessResponse:
+    check_ts = now_utc or dt.datetime.now(dt.timezone.utc)
+    threshold_h = _freshness_threshold_hours(check_ts)
+    fresh_cutoff = check_ts - dt.timedelta(hours=threshold_h)
 
     rows = db.execute(
         text(
@@ -676,6 +751,7 @@ def get_system_freshness(db: Session = Depends(get_db)) -> SystemFreshnessRespon
                         AND f.file_type = 'PriceFull'
                         AND f.status = 'SUCCESS'
                    ) AS last_price_run,
+                   MAX(s.last_file_published_at) FILTER (WHERE s.is_tracked = TRUE) AS latest_store_file_at,
                    (
                      SELECT MAX(f.processed_at)
                        FROM ingestion_files f
@@ -693,7 +769,7 @@ def get_system_freshness(db: Session = Depends(get_db)) -> SystemFreshnessRespon
                    COUNT(s.id) FILTER (WHERE s.is_tracked = TRUE) AS tracked_stores_count,
                    COUNT(s.id) FILTER (
                      WHERE s.is_tracked = TRUE
-                       AND s.last_synced_at > :fresh_cutoff
+                       AND s.last_file_published_at > :fresh_cutoff
                    ) AS fresh_stores_count
               FROM chains c
               LEFT JOIN stores s ON s.chain_id = c.chain_id
@@ -712,13 +788,12 @@ def get_system_freshness(db: Session = Depends(get_db)) -> SystemFreshnessRespon
         fresh = int(r["fresh_stores_count"] or 0)
         total_tracked += tracked
         pct = round(100.0 * fresh / tracked, 1) if tracked > 0 else 0.0
-        last_price = r["last_price_run"]
+        latest_file_at = r["latest_store_file_at"] or r["last_price_run"]
         last_promo = r["last_promo_run"]
         last_stores = r["last_stores_run"]
 
-        # Price freshness is strictly determined by PriceFull runs + tracked fresh store share
-        price_stale = _is_chain_stale(last_price, now_utc) or (tracked > 0 and pct < 95.0)
-        promo_stale = _is_chain_stale(last_promo, now_utc)
+        price_stale = _is_chain_stale(latest_file_at, check_ts) or (tracked > 0 and fresh == 0)
+        promo_stale = _is_chain_stale(last_promo, check_ts)
 
         chains_out.append(
             ChainFreshnessOut(
@@ -727,7 +802,7 @@ def get_system_freshness(db: Session = Depends(get_db)) -> SystemFreshnessRespon
                 scraper_key=r["scraper_key"],
                 publish_cadence_hours=r["publish_cadence_hours"],
                 threshold_hours=int(threshold_h),
-                last_successful_run=last_price,
+                last_successful_run=latest_file_at,
                 last_promo_run=last_promo,
                 last_stores_run=last_stores,
                 tracked_stores_count=tracked,
@@ -738,8 +813,54 @@ def get_system_freshness(db: Session = Depends(get_db)) -> SystemFreshnessRespon
             )
         )
 
+    store_rows = db.execute(
+        text(
+            """
+            SELECT s.id AS store_id,
+                   s.chain_id,
+                   c.name_he AS chain_name_he,
+                   s.sub_chain_id,
+                   s.sub_chain_name,
+                   s.store_code,
+                   s.name,
+                   s.city,
+                   s.last_file_published_at
+              FROM stores s
+              JOIN chains c ON c.chain_id = s.chain_id
+             WHERE c.is_active = TRUE
+               AND s.is_tracked = TRUE
+             ORDER BY s.chain_id ASC,
+                      CASE WHEN s.sub_chain_id ~ '^\\d+$' THEN s.sub_chain_id::int ELSE 0 END ASC,
+                      CASE WHEN s.store_code ~ '^\\d+$' THEN s.store_code::int ELSE 0 END ASC,
+                      s.id ASC;
+            """
+        )
+    ).mappings()
+
+    stores_out = [
+        StoreFreshnessOut(
+            store_id=sr["store_id"],
+            chain_id=sr["chain_id"],
+            chain_name_he=sr["chain_name_he"],
+            sub_chain_id=sr["sub_chain_id"],
+            sub_chain_name=sr["sub_chain_name"],
+            store_code=sr["store_code"],
+            name=sr["name"],
+            city=sr["city"],
+            last_file_published_at=sr["last_file_published_at"],
+            stale=_is_chain_stale(sr["last_file_published_at"], check_ts),
+        )
+        for sr in store_rows
+    ]
+
     return SystemFreshnessResponse(
-        checked_at=now_utc,
+        checked_at=check_ts,
         total_tracked_stores=total_tracked,
         chains=chains_out,
+        stores=stores_out,
     )
+
+
+@router.get("/system/freshness", response_model=SystemFreshnessResponse)
+def get_system_freshness(db: Session = Depends(get_db)) -> SystemFreshnessResponse:
+    return compute_system_freshness(db)

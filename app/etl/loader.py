@@ -29,6 +29,7 @@ from app.etl.parser import (
 logger = logging.getLogger(__name__)
 
 REQUIRED_COORDS_COLUMNS = {"chain_id", "sub_chain_id", "store_code", "lat", "lng"}
+PRICE_RATIO_SUSPECT_THRESHOLD = Decimal("2.5")  # [to calibrate]
 
 
 @dataclass
@@ -352,6 +353,7 @@ def ingest_price_full_file(
     conn: psycopg.Connection,
     file_path: Path,
     chain_id: str,
+    ingested_at: dt.datetime | None = None,
 ) -> IngestionOutcome:
     """Ingest a PriceFull XML file for a tracked store using bulk COPY into a staging temp table."""
     file_name = file_path.name
@@ -360,7 +362,9 @@ def ingest_price_full_file(
         return IngestionOutcome(chain_id, file_name, "PriceFull", "SKIPPED_DUPLICATE")
 
     published_at = parse_filename_published_at(file_name)
-    seen_at = dt.datetime.now(dt.timezone.utc)
+    now_utc = ingested_at or dt.datetime.now(dt.timezone.utc)
+    # M2.1: last_seen_at = LEAST(ingestion time, file_published_at); fall back to ingestion time if unparseable
+    seen_at = min(now_utc, published_at) if published_at is not None else now_utc
 
     fb_sub, fb_store = "1", "0"
     m_fn = _FNAME_STORE_RE.match(file_name)
@@ -613,7 +617,7 @@ def ingest_price_full_file(
             )
             price_changes = cur.rowcount
 
-            # 5. Upsert store_prices & refresh last_seen_at
+            # 5. Upsert store_prices & refresh last_seen_at (monotonic GREATEST so older re-runs never regress)
             cur.execute(
                 """
                 INSERT INTO store_prices (store_id, barcode, price, price_updated_at, last_seen_at)
@@ -622,13 +626,42 @@ def ingest_price_full_file(
                 ON CONFLICT (store_id, barcode) DO UPDATE
                   SET price = EXCLUDED.price,
                       price_updated_at = EXCLUDED.price_updated_at,
-                      last_seen_at = EXCLUDED.last_seen_at;
+                      last_seen_at = GREATEST(store_prices.last_seen_at, EXCLUDED.last_seen_at);
                 """,
                 (store_id, seen_at),
             )
 
-            # 6. Refresh store last_synced_at & log ingestion_files
-            cur.execute("UPDATE stores SET last_synced_at = %s WHERE id = %s;", (seen_at, store_id))
+            # 6. Recompute cross-chain price_ratio_suspect (max/min > 2.5 across >=2 active chains) for touched barcodes
+            cur.execute(
+                """
+                UPDATE products p
+                   SET price_ratio_suspect = COALESCE((
+                         SELECT COUNT(DISTINCT s.chain_id) >= 2
+                                AND (MAX(sp.price) / NULLIF(MIN(sp.price), 0)) > %s
+                           FROM store_prices sp
+                           JOIN stores s ON s.id = sp.store_id
+                           JOIN chains c ON c.chain_id = s.chain_id
+                          WHERE sp.barcode = p.barcode
+                            AND s.is_tracked = TRUE
+                            AND c.is_active = TRUE
+                            AND sp.last_seen_at > %s - INTERVAL '7 days'
+                       ), FALSE)
+                  FROM (SELECT DISTINCT barcode FROM tmp_price_stage) stg
+                 WHERE p.barcode = stg.barcode;
+                """,
+                (PRICE_RATIO_SUSPECT_THRESHOLD, now_utc),
+            )
+
+            # 7. Refresh store last_synced_at & last_file_published_at, then log ingestion_files
+            cur.execute(
+                """
+                UPDATE stores
+                   SET last_synced_at = %s,
+                       last_file_published_at = GREATEST(COALESCE(last_file_published_at, %s), %s)
+                 WHERE id = %s;
+                """,
+                (now_utc, seen_at, seen_at, store_id),
+            )
             cur.execute(
                 """
                 INSERT INTO ingestion_files

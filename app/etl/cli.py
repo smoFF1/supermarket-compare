@@ -350,32 +350,72 @@ def run_chain_pipeline(
     return results
 
 
-def run_cache_images(min_chains: int = 3, limit: int | None = None) -> dict[str, int]:
-    """Download and cache studio packshots locally under <raw_dir>/_images/ for popular multi-chain products."""
+def _load_barcodes_file(barcodes_file: Path, limit: int | None = None) -> list[str]:
+    if not barcodes_file.is_file():
+        raise FileNotFoundError(f"Barcodes file not found: {barcodes_file}")
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw_line in barcodes_file.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        token = line.split(",")[0].strip().strip('"').strip("'")
+        if token.lower() == "barcode":
+            continue
+        if token.isdigit() and len(token) in (8, 13) and token not in seen:
+            seen.add(token)
+            out.append(token)
+            if limit is not None and limit > 0 and len(out) >= limit:
+                break
+    return out
+
+
+def run_cache_images(
+    min_chains: int = 3,
+    limit: int | None = None,
+    barcodes_file: Path | None = None,
+) -> dict[str, int | bool | None]:
+    """Manual one-off tool to cache studio packshots locally when IMAGE_FETCH_ENABLED=true."""
     settings = get_settings()
+    if not settings.image_fetch_enabled:
+        logger.info("IMAGE_FETCH_ENABLED is false; skipping outbound image fetch.")
+        return {
+            "fetch_enabled": False,
+            "total": 0,
+            "already_on_disk": 0,
+            "downloaded": 0,
+            "missing": 0,
+            "skipped_robots": 0,
+            "transient_errors": 0,
+            "stopped_status": None,
+        }
+
     with get_psycopg_conn() as conn:
-        with conn.cursor() as cur:
-            sql = """
-                WITH bc_chains AS (
-                  SELECT sp.barcode, COUNT(DISTINCT s.chain_id) AS n_chains
-                    FROM store_prices sp
-                    JOIN stores s ON s.id = sp.store_id
-                   WHERE s.is_tracked = TRUE
-                   GROUP BY sp.barcode
-                )
-                SELECT p.barcode
-                  FROM products p
-                  JOIN bc_chains b ON b.barcode = p.barcode
-                 WHERE p.image_checked_at IS NULL
-                   AND b.n_chains >= %s
-                 ORDER BY b.n_chains DESC, p.barcode ASC
-            """
-            params: list[object] = [min_chains]
-            if limit is not None and limit > 0:
-                sql += " LIMIT %s"
-                params.append(limit)
-            cur.execute(sql, params)
-            target_bcs = [str(r[0]) for r in cur.fetchall()]
+        if barcodes_file is not None:
+            target_bcs = _load_barcodes_file(barcodes_file, limit=limit)
+        else:
+            with conn.cursor() as cur:
+                sql = """
+                    WITH bc_chains AS (
+                      SELECT sp.barcode, COUNT(DISTINCT s.chain_id) AS n_chains
+                        FROM store_prices sp
+                        JOIN stores s ON s.id = sp.store_id
+                       WHERE s.is_tracked = TRUE
+                       GROUP BY sp.barcode
+                    )
+                    SELECT p.barcode
+                      FROM products p
+                      JOIN bc_chains b ON b.barcode = p.barcode
+                     WHERE p.image_checked_at IS NULL
+                       AND b.n_chains >= %s
+                     ORDER BY b.n_chains DESC, p.barcode ASC
+                """
+                params: list[object] = [min_chains]
+                if limit is not None and limit > 0:
+                    sql += " LIMIT %s"
+                    params.append(limit)
+                cur.execute(sql, params)
+                target_bcs = [str(r[0]) for r in cur.fetchall()]
         return cache_product_images_to_disk(conn, settings.raw_dir, target_bcs)
 
 
@@ -437,10 +477,16 @@ def main(argv: list[str] | None = None) -> int:
 
     p_img = sub.add_parser(
         "cache-images",
-        help="Download and cache product packshots onto local disk (<raw_dir>/_images/)",
+        help="Manual one-off tool (requires IMAGE_FETCH_ENABLED=true) to cache packshots onto local disk",
     )
     p_img.add_argument("--min-chains", type=int, default=3, choices=[1, 2, 3])
     p_img.add_argument("--limit", type=int, default=None)
+    p_img.add_argument(
+        "--barcodes-file",
+        type=str,
+        default=None,
+        help="Optional file containing barcodes (one per line or CSV with barcode column)",
+    )
 
     p_is = sub.add_parser("inspect-item-status", help="Inspect <ItemStatus> value counts across samples/")
     p_is.add_argument("--samples-dir", default="samples")
@@ -477,7 +523,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if healthy else 1
 
     if args.cmd == "cache-images":
-        stats = run_cache_images(min_chains=args.min_chains, limit=args.limit)
+        if not get_settings().image_fetch_enabled:
+            print(
+                "IMAGE_FETCH_ENABLED is false; outbound image fetching is disabled (saved 0 files). "
+                "Set IMAGE_FETCH_ENABLED=true explicitly for a manual one-off run."
+            )
+            return 1
+        bc_file = Path(args.barcodes_file) if args.barcodes_file else None
+        stats = run_cache_images(min_chains=args.min_chains, limit=args.limit, barcodes_file=bc_file)
+        print(f"Saved {stats['downloaded']} image files.")
         print(json.dumps(stats, ensure_ascii=False, indent=2))
         return 0
 

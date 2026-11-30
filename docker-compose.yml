@@ -33,6 +33,7 @@ services:
       RAW_DIR: /app/raw
       DATA_DIR: /app/data
       USE_PRICE_DELTAS: ${USE_PRICE_DELTAS:-false}
+      IMAGE_FETCH_ENABLED: "false"
     ports:
       - "${BIND_HOST:-127.0.0.1}:8000:8000"
     volumes:
@@ -71,6 +72,7 @@ services:
       RAW_DIR: /app/raw
       DATA_DIR: /app/data
       USE_PRICE_DELTAS: ${USE_PRICE_DELTAS:-false}
+      IMAGE_FETCH_ENABLED: "false"
       WORKER_RUN_ON_STARTUP: ${WORKER_RUN_ON_STARTUP:-false}
     volumes:
       - ./raw:/app/raw

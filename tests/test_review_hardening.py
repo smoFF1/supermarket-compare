@@ -308,7 +308,11 @@ def test_freshness_separates_pricefull_from_stores_and_privacy_headers_work(
     isolated_test_db: str, tmp_path: Path  # noqa: F811
 ) -> None:
     dsn = isolated_test_db
-    pf_50 = tmp_path / "PriceFull7290058140886-001-050-20261130-080000.xml"
+    import datetime as dt
+    from app.etl.normalize import ISRAEL_TZ
+
+    today_ymd = dt.datetime.now(ISRAEL_TZ).strftime("%Y%m%d")
+    pf_50 = tmp_path / f"PriceFull7290058140886-001-050-{today_ymd}-000500.xml"
     pf_50.write_text(
         "<Root><ChainID>7290058140886</ChainID><SubChainID>001</SubChainID><StoreID>050</StoreID>"
         "<Items><Item><ItemCode>7290000042442</ItemCode><ItemName>חלב תנובה 3% 1 ליטר</ItemName>"
@@ -339,16 +343,18 @@ def test_freshness_separates_pricefull_from_stores_and_privacy_headers_work(
         assert ingest_price_full_file(conn, pf_50, cid).status == "SUCCESS"
         assert ingest_promo_full_file(conn, promo_50, cid).status == "SUCCESS"
 
-        # Backdate ONLY PriceFull + store.last_synced_at by 96h, keeping Stores & PromoFull fresh today!
+        # Backdate ONLY PriceFull + store.last_file_published_at / last_synced_at by 96h, keeping Stores & PromoFull fresh today!
         # Also mark product size_conflict = TRUE to test unit-price suppression.
         with conn.cursor() as cur:
             cur.execute(
-                "UPDATE ingestion_files SET processed_at = NOW() - INTERVAL '96 hours' "
+                "UPDATE ingestion_files SET processed_at = NOW() - INTERVAL '96 hours', "
+                "file_published_at = NOW() - INTERVAL '96 hours' "
                 "WHERE chain_id = %s AND file_type = 'PriceFull';",
                 (cid,),
             )
             cur.execute(
-                "UPDATE stores SET last_synced_at = NOW() - INTERVAL '96 hours' WHERE chain_id = %s;",
+                "UPDATE stores SET last_synced_at = NOW() - INTERVAL '96 hours', "
+                "last_file_published_at = NOW() - INTERVAL '96 hours' WHERE chain_id = %s;",
                 (cid,),
             )
             cur.execute("UPDATE products SET size_conflict = TRUE WHERE barcode = '7290000042442';")
@@ -435,10 +441,15 @@ def test_xml_parsers_disable_external_entities(tmp_path: Path) -> None:
     assert "TOP_SECRET_XXE_TOKEN" not in pf_parsed.items["7290000042442"].raw_name
 
 
-def test_download_packshot_bytes_enforces_content_type_size_cap_and_no_redirects() -> None:
+def test_download_packshot_bytes_enforces_content_type_size_cap_and_no_redirects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import httpx
 
-    from app.etl.images import JPEG_MAGIC, MAX_IMAGE_BYTES, download_packshot_bytes
+    from app.config import get_settings
+    from app.etl.images import JPEG_MAGIC, MAX_IMAGE_BYTES, PolitePackshotFetcher, download_packshot_bytes
+
+    monkeypatch.setattr(get_settings(), "image_fetch_enabled", True)
 
     valid_jpeg = JPEG_MAGIC + (b"\x00" * 600)
     oversized_jpeg = JPEG_MAGIC + (b"\x00" * (MAX_IMAGE_BYTES + 1024))
@@ -448,24 +459,40 @@ def test_download_packshot_bytes_enforces_content_type_size_cap_and_no_redirects
 
     def _rejecting_handler(request: httpx.Request) -> httpx.Response:
         calls.append(str(request.url))
+        if str(request.url).endswith("/robots.txt"):
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
         if "medium.jpg" in str(request.url):
             return httpx.Response(302, headers={"Location": "http://127.0.0.1:9999/secret"})
-        if "large.jpg" in str(request.url):
-            return httpx.Response(200, headers={"Content-Type": "text/html"}, content=valid_jpeg)
-        return httpx.Response(200, headers={"Content-Type": "image/jpeg"}, content=oversized_jpeg)
+        return httpx.Response(200, headers={"Content-Type": "text/html"}, content=valid_jpeg)
 
     with httpx.Client(transport=httpx.MockTransport(_rejecting_handler), follow_redirects=False) as client:
-        data, mark_checked = download_packshot_bytes(client, "7290000042442")
+        fetcher = PolitePackshotFetcher(client, min_interval_sec=0.0)
+        data, mark_checked = download_packshot_bytes(client, "7290000042442", fetcher=fetcher)
     assert data is None
     assert mark_checked is True
     assert not any("127.0.0.1" in u for u in calls)
 
+    # Oversized stream rejected cleanly
+    def _oversized_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/robots.txt"):
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+        return httpx.Response(200, headers={"Content-Type": "image/jpeg"}, content=oversized_jpeg)
+
+    with httpx.Client(transport=httpx.MockTransport(_oversized_handler), follow_redirects=False) as client:
+        fetcher_big = PolitePackshotFetcher(client, min_interval_sec=0.0)
+        data_big, mark_big = download_packshot_bytes(client, "7290000042442", fetcher=fetcher_big)
+    assert data_big is None
+    assert mark_big is True
+
     # 2. Valid image/jpeg within size bounds succeeds
-    def _ok_handler(_request: httpx.Request) -> httpx.Response:
+    def _ok_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/robots.txt"):
+            return httpx.Response(200, text="User-agent: *\nAllow: /\n")
         return httpx.Response(200, headers={"Content-Type": "image/jpeg; charset=binary"}, content=valid_jpeg)
 
     with httpx.Client(transport=httpx.MockTransport(_ok_handler), follow_redirects=False) as client:
-        data_ok, mark_ok = download_packshot_bytes(client, "7290000042442")
+        fetcher_ok = PolitePackshotFetcher(client, min_interval_sec=0.0)
+        data_ok, mark_ok = download_packshot_bytes(client, "7290000042442", fetcher=fetcher_ok)
     assert data_ok == valid_jpeg
     assert mark_ok is True
 
@@ -473,11 +500,15 @@ def test_download_packshot_bytes_enforces_content_type_size_cap_and_no_redirects
 def test_search_like_escapes_percent_and_image_endpoints_require_existing_product(
     isolated_test_db: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch  # noqa: F811
 ) -> None:
+    import datetime as dt
+
     from app.config import get_settings
     from app.etl.images import JPEG_MAGIC, local_image_disk_path
+    from app.etl.normalize import ISRAEL_TZ
 
     dsn = isolated_test_db
-    pf = tmp_path / "PriceFull7290058140886-001-050-20261130-140000.xml"
+    today_ymd = dt.datetime.now(ISRAEL_TZ).strftime("%Y%m%d")
+    pf = tmp_path / f"PriceFull7290058140886-001-050-{today_ymd}-000500.xml"
     pf.write_text(
         "<Root><ChainID>7290058140886</ChainID><SubChainID>001</SubChainID><StoreID>050</StoreID>"
         "<Items>"
@@ -500,11 +531,12 @@ def test_search_like_escapes_percent_and_image_endpoints_require_existing_produc
     fake_raw = tmp_path / "raw_imgs"
     monkeypatch.setattr(get_settings(), "raw_dir", fake_raw)
     monkeypatch.setattr(get_settings(), "database_url", _test_sqlalchemy_url())
+    monkeypatch.setattr(get_settings(), "image_fetch_enabled", True)
 
     fake_jpeg = JPEG_MAGIC + (b"\x00" * 600)
     fetched_bcs: list[str] = []
 
-    def _fake_download(_client, bc: str) -> tuple[bytes | None, bool]:  # noqa: ANN001
+    def _fake_download(_client, bc: str, fetcher=None) -> tuple[bytes | None, bool]:  # noqa: ANN001, ARG001
         fetched_bcs.append(bc)
         return fake_jpeg, True
 

@@ -1,6 +1,6 @@
 [project]
 name = "supermarket-compare"
-version = "0.1.0"
+version = "0.2.1"
 description = "Israeli Supermarket Price Comparison Web App"
 requires-python = ">=3.12"
 

@@ -8,6 +8,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL, make_url
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+APP_VERSION = "0.2.1"
 
 
 class Settings(BaseSettings):
@@ -27,6 +28,7 @@ class Settings(BaseSettings):
     raw_dir: Path = PROJECT_ROOT / "raw"
     data_dir: Path = PROJECT_ROOT / "data"
     use_price_deltas: bool = False
+    image_fetch_enabled: bool = False
 
     llm_provider: str = ""
     llm_model: str = ""

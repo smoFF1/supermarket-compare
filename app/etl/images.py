@@ -1,11 +1,13 @@
-"""Local disk product image cache + polite one-time packshot downloader (Approach 2).
+"""Local disk product image cache + polite manual Rami Levy CDN fetcher (M2.1).
 
-Priority order for every barcode:
-1. Local disk file under `<raw_dir>/_images/<prefix>/<barcode>.jpg` (served directly, 0 external requests).
-2. If never checked before: one-time download from Israeli packshot CDNs (Rami Levy CDN -> Pricez CDN),
-   saved atomically to local disk forever and recorded in `products.image_url` / `products.image_checked_at`.
-3. If neither CDN has an image: mark `image_checked_at = NOW()` with `image_url = NULL` so we never
-   re-query external servers, and the UI renders the Category SVG Icon fallback (Option C).
+Rules (SPEC / M2.1):
+1. `IMAGE_FETCH_ENABLED` defaults to `False` everywhere (code, `.env.example`, `docker-compose.yml`).
+2. When `IMAGE_FETCH_ENABLED` is `False`, NO code path makes any outbound HTTP request and
+   `products.image_checked_at` / `products.image_url` are NEVER written.
+3. Only the Rami Levy CDN (`img.rami-levy.co.il`) is used when explicitly enabled for a manual CLI run,
+   identifying honestly as `supermarket-compare/<version> (+https://github.com/smoFF1/supermarket-compare)`,
+   checking `robots.txt` once per run per host, enforcing `<= 1` request/sec/host, and stopping the run
+   immediately on HTTP `403` or `429`.
 """
 from __future__ import annotations
 
@@ -14,21 +16,26 @@ import logging
 import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+import urllib.parse
+import urllib.robotparser
+from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 
 import httpx
 import psycopg
 
+from app.config import APP_VERSION, get_settings
+
 logger = logging.getLogger(__name__)
 
-PACKSHOT_USER_AGENT = "Mozilla/5.0 (compatible; supermarket-compare-il/0.2)"
+PACKSHOT_USER_AGENT = (
+    f"supermarket-compare/{APP_VERSION} (+https://github.com/smoFF1/supermarket-compare)"
+)
 
 PACKSHOT_URL_TEMPLATES: tuple[str, ...] = (
     "https://img.rami-levy.co.il/product/{barcode}/medium.jpg",
     "https://img.rami-levy.co.il/product/{barcode}/large.jpg",
-    "https://m.pricez.co.il/ProductPictures/{barcode}.jpg",
 )
 
 JPEG_MAGIC = b"\xff\xd8"
@@ -37,6 +44,7 @@ WEBP_MAGIC = b"RIFF"
 
 MIN_IMAGE_BYTES = 400
 MAX_IMAGE_BYTES = 2 * 1024 * 1024  # 2 MB upper bound per packshot
+MIN_HOST_INTERVAL_SEC = 1.01  # Strictly <= 1 request/second per host
 
 _BARCODE_LOCKS_GUARD = threading.Lock()
 _BARCODE_LOCKS: dict[str, threading.Lock] = {}
@@ -70,6 +78,18 @@ def local_image_disk_path(raw_dir: Path, barcode: str) -> Path:
     return raw_dir / "_images" / prefix / f"{bc}.jpg"
 
 
+def has_local_image_file(raw_dir: Path, barcode: str) -> bool:
+    """Return True strictly when a valid cached image file already exists on local disk."""
+    bc = barcode.strip()
+    if not is_valid_barcode_key(bc):
+        return False
+    p = local_image_disk_path(raw_dir, bc)
+    if not p.is_file():
+        return False
+    size = p.stat().st_size
+    return MIN_IMAGE_BYTES <= size <= MAX_IMAGE_BYTES
+
+
 def detect_image_media_type(head_bytes: bytes) -> str:
     if head_bytes.startswith(PNG_MAGIC):
         return "image/png"
@@ -91,53 +111,164 @@ def _is_valid_image_payload(content: bytes, content_type: str) -> bool:
     return False
 
 
-def download_packshot_bytes(client: httpx.Client, barcode: str) -> tuple[bytes | None, bool]:
-    """Download studio packshot image bytes for `barcode` with strict type & size limits.
+class PolitePackshotFetcher:
+    """Run-scoped polite fetcher enforcing robots.txt, <=1 req/s/host, and stop-on-403/429."""
 
-    Returns `(image_bytes_or_none, mark_as_checked)`.
-    - `mark_as_checked = True` when an image was downloaded OR all sources definitively returned 4xx/invalid.
-    - `mark_as_checked = False` if a transient network/rate-limit error prevented checking.
-    """
-    bc = barcode.strip()
-    if not is_valid_barcode_key(bc):
-        return None, True
+    def __init__(
+        self,
+        client: httpx.Client,
+        min_interval_sec: float = MIN_HOST_INTERVAL_SEC,
+        monotonic_fn: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.client = client
+        self.min_interval_sec = min_interval_sec
+        self._monotonic = monotonic_fn
+        self._sleep = sleep_fn
+        self._last_req_ts: dict[str, float] = {}
+        self._robots: dict[str, urllib.robotparser.RobotFileParser | None] = {}
+        self._robots_transient_hosts: set[str] = set()
+        self.stopped_status: int | None = None
+        self.skipped_robots: int = 0
 
-    saw_transient_error = False
-    for tmpl in PACKSHOT_URL_TEMPLATES:
-        url = tmpl.format(barcode=bc)
+    def _throttle_host(self, host: str) -> None:
+        now = self._monotonic()
+        prev = self._last_req_ts.get(host)
+        if prev is not None:
+            elapsed = now - prev
+            if elapsed < self.min_interval_sec:
+                self._sleep(self.min_interval_sec - elapsed)
+        self._last_req_ts[host] = self._monotonic()
+
+    def _ensure_robots(self, scheme: str, host: str) -> urllib.robotparser.RobotFileParser | None:
+        if host in self._robots:
+            return self._robots[host]
+        if host in self._robots_transient_hosts:
+            return None
+
+        robots_url = f"{scheme}://{host}/robots.txt"
+        self._throttle_host(host)
         try:
-            with client.stream("GET", url) as resp:
-                if resp.status_code == 200:
-                    ctype = resp.headers.get("content-type") or ""
-                    media_type = ctype.split(";", 1)[0].strip().lower()
-                    if not media_type.startswith("image/"):
-                        continue
+            resp = self.client.get(robots_url)
+        except httpx.HTTPError:
+            self._robots_transient_hosts.add(host)
+            return None
 
-                    cl_header = resp.headers.get("content-length")
-                    if cl_header and cl_header.isdigit():
-                        cl_val = int(cl_header)
-                        if cl_val < MIN_IMAGE_BYTES or cl_val > MAX_IMAGE_BYTES:
+        if resp.status_code in (403, 429):
+            self.stopped_status = resp.status_code
+            logger.warning("Stopping image fetch run: HTTP %d while fetching %s", resp.status_code, robots_url)
+            self._robots[host] = None
+            return None
+
+        if resp.status_code == 200:
+            rp = urllib.robotparser.RobotFileParser()
+            rp.parse(resp.text.splitlines())
+            self._robots[host] = rp
+            return rp
+
+        if resp.status_code in (404, 410):
+            # Standard RFC 9309: missing robots.txt allows crawling
+            rp_allow = urllib.robotparser.RobotFileParser()
+            rp_allow.parse([])
+            self._robots[host] = rp_allow
+            return rp_allow
+
+        self._robots_transient_hosts.add(host)
+        return None
+
+    def is_url_allowed(self, url: str) -> bool:
+        parts = urllib.parse.urlsplit(url)
+        scheme = parts.scheme or "https"
+        host = parts.netloc
+        rp = self._ensure_robots(scheme, host)
+        if self.stopped_status is not None or rp is None:
+            return False
+        if not rp.can_fetch(PACKSHOT_USER_AGENT, url):
+            self.skipped_robots += 1
+            return False
+        return True
+
+    def fetch_barcode_bytes(self, barcode: str) -> tuple[bytes | None, bool]:
+        """Fetch packshot bytes for `barcode`.
+
+        Returns `(image_bytes_or_none, mark_as_checked)`.
+        Never makes outbound requests if `IMAGE_FETCH_ENABLED` is False or after `403`/`429`.
+        """
+        if not get_settings().image_fetch_enabled or self.stopped_status is not None:
+            return None, False
+
+        bc = barcode.strip()
+        if not is_valid_barcode_key(bc):
+            return None, False
+
+        saw_non_definitive = False
+        for tmpl in PACKSHOT_URL_TEMPLATES:
+            if self.stopped_status is not None:
+                return None, False
+
+            url = tmpl.format(barcode=bc)
+            host = urllib.parse.urlsplit(url).netloc
+            if not self.is_url_allowed(url):
+                saw_non_definitive = True
+                if self.stopped_status is not None:
+                    return None, False
+                continue
+
+            self._throttle_host(host)
+            try:
+                with self.client.stream("GET", url) as resp:
+                    if resp.status_code in (403, 429):
+                        self.stopped_status = resp.status_code
+                        logger.warning(
+                            "Stopping image fetch run immediately on HTTP %d for %s",
+                            resp.status_code,
+                            url,
+                        )
+                        return None, False
+
+                    if resp.status_code == 200:
+                        ctype = resp.headers.get("content-type") or ""
+                        media_type = ctype.split(";", 1)[0].strip().lower()
+                        if not media_type.startswith("image/"):
                             continue
 
-                    buf = bytearray()
-                    too_large = False
-                    for chunk in resp.iter_bytes(chunk_size=32768):
-                        buf.extend(chunk)
-                        if len(buf) > MAX_IMAGE_BYTES:
-                            too_large = True
-                            break
+                        cl_header = resp.headers.get("content-length")
+                        if cl_header and cl_header.isdigit():
+                            cl_val = int(cl_header)
+                            if cl_val < MIN_IMAGE_BYTES or cl_val > MAX_IMAGE_BYTES:
+                                continue
 
-                    if not too_large:
-                        data = bytes(buf)
-                        if _is_valid_image_payload(data, ctype):
-                            return data, True
-                elif resp.status_code == 429 or resp.status_code >= 500:
-                    saw_transient_error = True
-        except httpx.HTTPError:
-            saw_transient_error = True
-            continue
+                        buf = bytearray()
+                        too_large = False
+                        for chunk in resp.iter_bytes(chunk_size=32768):
+                            buf.extend(chunk)
+                            if len(buf) > MAX_IMAGE_BYTES:
+                                too_large = True
+                                break
 
-    return None, (not saw_transient_error)
+                        if not too_large:
+                            data = bytes(buf)
+                            if _is_valid_image_payload(data, ctype):
+                                return data, True
+                    elif resp.status_code >= 500:
+                        saw_non_definitive = True
+            except httpx.HTTPError:
+                saw_non_definitive = True
+                continue
+
+        return None, (not saw_non_definitive)
+
+
+def download_packshot_bytes(
+    client: httpx.Client,
+    barcode: str,
+    fetcher: PolitePackshotFetcher | None = None,
+) -> tuple[bytes | None, bool]:
+    """Download studio packshot image bytes for `barcode` when `IMAGE_FETCH_ENABLED` is True."""
+    if not get_settings().image_fetch_enabled:
+        return None, False
+    active_fetcher = fetcher or PolitePackshotFetcher(client)
+    return active_fetcher.fetch_barcode_bytes(barcode)
 
 
 def save_image_bytes_atomic(dest_path: Path, data: bytes) -> None:
@@ -151,18 +282,23 @@ def ensure_local_image_file(
     raw_dir: Path,
     barcode: str,
     client: httpx.Client | None = None,
+    fetcher: PolitePackshotFetcher | None = None,
 ) -> tuple[Path | None, bool]:
     """Ensure `<raw_dir>/_images/<prefix>/<barcode>.jpg` exists on disk.
 
-    Returns `(path_if_available, mark_as_checked)`.
+    When `IMAGE_FETCH_ENABLED` is False, serves ONLY already-cached disk files and never makes
+    outbound requests or marks products as checked.
     """
     bc = barcode.strip()
     if not is_valid_barcode_key(bc):
-        return None, True
+        return None, False
 
     dest = local_image_disk_path(raw_dir, bc)
-    if dest.is_file() and MIN_IMAGE_BYTES <= dest.stat().st_size <= MAX_IMAGE_BYTES:
+    if has_local_image_file(raw_dir, bc):
         return dest, True
+
+    if not get_settings().image_fetch_enabled:
+        return None, False
 
     cm = (
         nullcontext(client)
@@ -174,7 +310,7 @@ def ensure_local_image_file(
         )
     )
     with cm as http_client:
-        img_bytes, mark_checked = download_packshot_bytes(http_client, bc)
+        img_bytes, mark_checked = download_packshot_bytes(http_client, bc, fetcher=fetcher)
 
     if img_bytes is not None:
         save_image_bytes_atomic(dest, img_bytes)
@@ -182,42 +318,48 @@ def ensure_local_image_file(
     return None, mark_checked
 
 
-# Backwards-compatible helper signature for unit/API mocking
-def fetch_off_image_url(client: httpx.Client, barcode: str, raw_dir: Path | None = None) -> tuple[str | None, bool]:
-    bc = barcode.strip()
-    if raw_dir is not None:
-        p, mark = ensure_local_image_file(raw_dir, bc, client=client)
-        return (local_image_rel_url(bc) if p is not None else None), mark
-
-    img_bytes, mark = download_packshot_bytes(client, bc)
-    return (local_image_rel_url(bc) if img_bytes is not None else None), mark
-
-
-def resolve_product_images(
-    conn: psycopg.Connection,
-    barcodes: list[str],
-    raw_dir: Path,
-) -> dict[str, str | None]:
-    cache_product_images_to_disk(conn, raw_dir, barcodes)
-    out: dict[str, str | None] = {}
-    with conn.cursor() as cur:
-        cur.execute("SELECT barcode, image_url FROM products WHERE barcode = ANY(%s);", (barcodes,))
-        for bc, u in cur.fetchall():
-            out[str(bc)] = u
-    return out
-
-
 def cache_product_images_to_disk(
     conn: psycopg.Connection,
     raw_dir: Path,
     barcodes: list[str],
-    max_workers: int = 6,
-    per_request_delay: float = 0.06,
-) -> dict[str, int]:
-    """Download and cache studio packshots onto local disk for `barcodes`, updating `products`."""
-    clean_bcs = list(dict.fromkeys(b.strip() for b in barcodes if b and b.strip()))
+    min_interval_sec: float = MIN_HOST_INTERVAL_SEC,
+    client: httpx.Client | None = None,
+) -> dict[str, int | bool | None]:
+    """Sequential polite downloader for manual CLI runs (`IMAGE_FETCH_ENABLED=true` required)."""
+    if not get_settings().image_fetch_enabled:
+        return {
+            "fetch_enabled": False,
+            "total": 0,
+            "already_on_disk": 0,
+            "downloaded": 0,
+            "missing": 0,
+            "skipped_robots": 0,
+            "transient_errors": 0,
+            "stopped_status": None,
+        }
+
+    clean_bcs = [
+        b
+        for b in dict.fromkeys(b.strip() for b in barcodes if b and b.strip())
+        if is_valid_barcode_key(b)
+    ]
     if not clean_bcs:
-        return {"total": 0, "already_on_disk": 0, "downloaded": 0, "missing": 0, "transient_errors": 0}
+        return {
+            "fetch_enabled": True,
+            "total": 0,
+            "already_on_disk": 0,
+            "downloaded": 0,
+            "missing": 0,
+            "skipped_robots": 0,
+            "transient_errors": 0,
+            "stopped_status": None,
+        }
+
+    # Filter strictly to barcodes that actually exist in `products`
+    with conn.cursor() as cur:
+        cur.execute("SELECT barcode FROM products WHERE barcode = ANY(%s);", (clean_bcs,))
+        existing_set = {str(r[0]) for r in cur.fetchall()}
+    clean_bcs = [b for b in clean_bcs if b in existing_set]
 
     already_disk = 0
     to_fetch: list[str] = []
@@ -225,8 +367,7 @@ def cache_product_images_to_disk(
     now_utc = dt.datetime.now(dt.timezone.utc)
 
     for bc in clean_bcs:
-        p = local_image_disk_path(raw_dir, bc)
-        if p.is_file() and p.stat().st_size >= 400:
+        if has_local_image_file(raw_dir, bc):
             already_disk += 1
             disk_backfill_updates.append((local_image_rel_url(bc), now_utc, bc))
         else:
@@ -246,71 +387,74 @@ def cache_product_images_to_disk(
 
     if not to_fetch:
         return {
+            "fetch_enabled": True,
             "total": len(clean_bcs),
             "already_on_disk": already_disk,
             "downloaded": 0,
             "missing": 0,
+            "skipped_robots": 0,
             "transient_errors": 0,
+            "stopped_status": None,
         }
 
-    # Process in chunks of 200 so DB commits incrementally and progress is logged cleanly
-    chunk_size = 200
-    with httpx.Client(
-        headers={"User-Agent": PACKSHOT_USER_AGENT},
-        timeout=8.0,
-        follow_redirects=False,
-        limits=httpx.Limits(max_connections=max_workers + 2, max_keepalive_connections=max_workers),
-    ) as client:
+    cm = (
+        nullcontext(client)
+        if client is not None
+        else httpx.Client(
+            headers={"User-Agent": PACKSHOT_USER_AGENT},
+            timeout=8.0,
+            follow_redirects=False,
+        )
+    )
+    with cm as http_client:
+        fetcher = PolitePackshotFetcher(http_client, min_interval_sec=min_interval_sec)
+        for idx, bc in enumerate(to_fetch, start=1):
+            if fetcher.stopped_status is not None:
+                break
 
-        def _worker(bc: str) -> tuple[str, str | None, bool]:
-            if per_request_delay > 0:
-                time.sleep(per_request_delay)
-            path, mark_checked = ensure_local_image_file(raw_dir, bc, client=client)
-            if path is not None:
-                return bc, local_image_rel_url(bc), True
-            return bc, None, mark_checked
-
-        for offset in range(0, len(to_fetch), chunk_size):
-            batch = to_fetch[offset : offset + chunk_size]
-            if max_workers <= 1:
-                batch_res = [_worker(b) for b in batch]
-            else:
-                with ThreadPoolExecutor(max_workers=min(max_workers, len(batch))) as pool:
-                    batch_res = list(pool.map(_worker, batch))
+            path, mark_checked = ensure_local_image_file(
+                raw_dir, bc, client=http_client, fetcher=fetcher
+            )
+            if fetcher.stopped_status is not None:
+                break
 
             ts = dt.datetime.now(dt.timezone.utc)
-            db_updates: list[tuple[str | None, dt.datetime, str]] = []
-            for bc, rel_url, mark_checked in batch_res:
-                if rel_url is not None:
-                    downloaded += 1
-                    db_updates.append((rel_url, ts, bc))
-                elif mark_checked:
-                    missing += 1
-                    db_updates.append((None, ts, bc))
-                else:
-                    transient += 1
-
-            if db_updates:
+            if path is not None:
+                downloaded += 1
                 with conn.cursor() as cur:
-                    cur.executemany(
+                    cur.execute(
                         "UPDATE products SET image_url = %s, image_checked_at = %s WHERE barcode = %s;",
-                        db_updates,
+                        (local_image_rel_url(bc), ts, bc),
                     )
                 conn.commit()
+            elif mark_checked:
+                missing += 1
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE products SET image_url = NULL, image_checked_at = %s WHERE barcode = %s;",
+                        (ts, bc),
+                    )
+                conn.commit()
+            else:
+                transient += 1
 
-            logger.info(
-                "Image cache progress: %d/%d processed (downloaded=%d, no_image=%d, transient=%d)",
-                min(offset + chunk_size, len(to_fetch)),
-                len(to_fetch),
-                downloaded,
-                missing,
-                transient,
-            )
+            if idx % 50 == 0 or idx == len(to_fetch):
+                logger.info(
+                    "Image cache progress: %d/%d processed (saved=%d, missing=%d, skipped_robots=%d)",
+                    idx,
+                    len(to_fetch),
+                    downloaded,
+                    missing,
+                    fetcher.skipped_robots,
+                )
 
     return {
+        "fetch_enabled": True,
         "total": len(clean_bcs),
         "already_on_disk": already_disk,
         "downloaded": downloaded,
         "missing": missing,
+        "skipped_robots": fetcher.skipped_robots,
         "transient_errors": transient,
+        "stopped_status": fetcher.stopped_status,
     }

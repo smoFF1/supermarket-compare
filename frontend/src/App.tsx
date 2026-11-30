@@ -55,12 +55,14 @@ interface ProductItem {
   display_name: string;
   manufacturer: string | null;
   image_url?: string | null;
+  has_local_image?: boolean;
   image_checked?: boolean;
   category_slug?: string | null;
   normalized_amount: string | null;
   normalized_unit: string | null;
   pack_count: number;
   size_conflict?: boolean;
+  price_ratio_suspect?: boolean;
   store_prices: StorePriceOffer[];
 }
 
@@ -524,6 +526,9 @@ export default function App() {
             </button>
           ))}
         </div>
+        <p className="mt-2.5 text-xs text-slate-500">
+          שימו לב: גרסה זו (v1) תומכת במוצרים ארוזים בעלי ברקוד בלבד — פירות, ירקות ובשר טרי הנמכרים במשקל בתפזורת אינם נתמכים כעת, והחיפושים המהירים (וכן סל הדוגמה העתידי) כוללים מוצרים ארוזים בלבד.
+        </p>
       </section>
 
       <main className="flex-1 space-y-3">
@@ -538,13 +543,13 @@ export default function App() {
 
         {products.map((prod) => {
           const sizeText = formatUnitLabel(prod.normalized_amount, prod.normalized_unit, prod.pack_count);
+          const hideUnitPrice = Boolean(prod.size_conflict || prod.price_ratio_suspect);
           return (
             <article key={prod.barcode} className="bg-white rounded-2xl shadow-sm border border-slate-200 p-4">
               <div className="flex items-center gap-4 mb-3">
                 <ProductThumbnail
                   barcode={prod.barcode}
-                  imageUrl={prod.image_url}
-                  imageChecked={prod.image_checked}
+                  hasLocalImage={Boolean(prod.has_local_image)}
                   displayName={prod.display_name}
                   categorySlug={prod.category_slug}
                   onZoom={(src, title, barcode) => setZoomImage({ src, title, barcode })}
@@ -560,11 +565,19 @@ export default function App() {
                         סתירת תכולה בין רשתות
                       </span>
                     )}
+                    {prod.price_ratio_suspect && (
+                      <span
+                        title="פער מחיר חריג (מעל פי 2.5) בין הרשתות לברקוד זה — ייתכן הבדל ביחידת המכירה או התנגשות ברקוד פנימי, ולכן מחיר ליחידת מידה הוסתר"
+                        className="text-[11px] bg-rose-100 text-rose-900 border border-rose-300 px-2 py-0.5 rounded-full font-medium"
+                      >
+                        פער מחיר חריג בין רשתות
+                      </span>
+                    )}
                   </div>
                   <p className="text-xs text-slate-500 mt-0.5">
                     ברקוד: <span className="font-mono">{prod.barcode}</span>
                     {prod.manufacturer ? ` · יצרן: ${prod.manufacturer}` : ""}
-                    {sizeText && !prod.size_conflict ? ` · תכולה: ${sizeText}` : ""}
+                    {sizeText && !hideUnitPrice ? ` · תכולה: ${sizeText}` : ""}
                   </p>
                 </div>
               </div>
@@ -692,7 +705,7 @@ export default function App() {
 
                         <div className="text-left shrink-0">
                           <div className="text-base font-bold text-slate-900">₪{Number(sp.price).toFixed(2)}</div>
-                          {sp.price_per_100 && prod.normalized_unit && !prod.size_conflict && (
+                          {sp.price_per_100 && prod.normalized_unit && !hideUnitPrice && (
                             <div className="text-xs text-slate-500">
                               ₪{Number(sp.price_per_100).toFixed(2)} ל-100{" "}
                               {prod.normalized_unit === "g" ? "גרם" : 'מ"ל'}
@@ -751,7 +764,19 @@ export default function App() {
           הנתונים מתפרסמים על ידי רשתות השיווק בהתאם לתקנות קידום התחרות בענף המזון (שקיפות מחירים).
         </p>
         <p>
-          המחירים המוצגים משקפים מחירי מדף בסניף (לא משלוחים), מבצעי מועדון/אשראי מוחרגים מחישוב המחיר, אין התחייבות למלאי בפועל בסניף, והמרחקים מחושבים בקו אווירי. תמונות המוצרים מוצגות להמחשה בלבד (פרויקט פורטפוליו לימודי).
+          המחירים המוצגים משקפים מחירי מדף בסניף (לא משלוחים), מבצעי מועדון/אשראי מוחרגים מחישוב המחיר, אין התחייבות למלאי בפועל בסניף, והמרחקים מחושבים בקו אווירי.
+        </p>
+        <p>
+          תמונות המוצרים והסימנים המסחריים שייכים לבעליהם החוקיים (שליפת תמונות כבויה כברירת מחדל). לבקשת הסרה ניתן לפתוח פניה במאגר הפרויקט:{" "}
+          <a
+            href="https://github.com/smoFF1/supermarket-compare/issues"
+            target="_blank"
+            rel="noreferrer"
+            className="underline hover:text-slate-700"
+          >
+            GitHub Issues
+          </a>
+          .
         </p>
       </footer>
     </div>

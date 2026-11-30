@@ -12,6 +12,7 @@ import sys
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
 
+from app.config import get_settings
 from app.etl.cli import (
     evaluate_pipeline_health,
     run_cache_images,
@@ -54,11 +55,12 @@ def job_daily_prices_and_promos() -> None:
     else:
         logger.info("Daily sync healthy: %d/%d (%.1f%%)", ok, len(outcomes), ratio * 100.0)
 
-    try:
-        img_stats = run_cache_images(min_chains=3, limit=300)
-        logger.info("Daily new core product image cache finished: %s", img_stats)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Daily image cache step encountered an error: %s", exc)
+    if get_settings().image_fetch_enabled:
+        try:
+            img_stats = run_cache_images(min_chains=3, limit=300)
+            logger.info("Daily new core product image cache finished: %s", img_stats)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Daily image cache step encountered an error: %s", exc)
 
 
 def create_scheduler() -> BlockingScheduler:

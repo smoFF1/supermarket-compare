@@ -11,6 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.api.v1 import router as v1_router
+from app.config import APP_VERSION
 from app.db import get_db
 
 _COORD_QUERY_RE = re.compile(r"([?&](?:lat|lng)=)[^&\s\"']+", re.IGNORECASE)
@@ -56,7 +57,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title="Israeli Supermarket Price Comparison API",
-    version="0.1.0",
+    version=APP_VERSION,
     lifespan=lifespan,
 )
 

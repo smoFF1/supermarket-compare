@@ -100,6 +100,7 @@ def isolated_test_db() -> Generator[str, None, None]:
             ("m0002", "0002_m2_stores_and_rejections.py"),
             ("m0003", "0003_product_images.py"),
             ("m0004", "0004_review_hardening.py"),
+            ("m0005", "0005_m2_1_cleanup.py"),
         ):
             spec = importlib.util.spec_from_file_location(
                 mod_name, PROJECT_ROOT / "alembic" / "versions" / rel_file
@@ -214,7 +215,10 @@ def test_m1_idempotent_ingestion_price_history_and_api_search(
             assert cur.fetchone()[0] == cnt_ph
 
         # 4. Newer PriceFull with a changed price logs exactly 1 row in price_history
-        updated_718 = tmp_path / "PriceFull7290058140886-001-718-20261128-120005.xml"
+        import datetime as dt
+
+        today_ymd = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
+        updated_718 = tmp_path / f"PriceFull7290058140886-001-718-{today_ymd}-010005.xml"
         updated_718.write_text(
             "<Root><ChainID>7290058140886</ChainID><SubChainID>001</SubChainID><StoreID>718</StoreID>"
             "<Items><Item><PriceUpdateTime>2026-11-28T09:00:00</PriceUpdateTime>"

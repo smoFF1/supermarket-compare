@@ -64,6 +64,7 @@ class Store(Base):
     match_quality: Mapped[str | None] = mapped_column(String(30), nullable=True)
     is_tracked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     last_synced_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_file_published_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class Category(Base):
@@ -116,6 +117,7 @@ class Product(Base):
     pack_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     size_source: Mapped[str] = mapped_column(String(20), nullable=False, default="NONE")
     size_conflict: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    price_ratio_suspect: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     attributes: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     classification_status: Mapped[str] = mapped_column(String(20), nullable=False, default="PENDING")
     confidence_score: Mapped[Decimal | None] = mapped_column(Numeric(3, 2), nullable=True)

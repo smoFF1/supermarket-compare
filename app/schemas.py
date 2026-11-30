@@ -25,6 +25,7 @@ class NearbyStoreOut(BaseModel):
     match_quality: str | None = None
     distance_km: float | None = None
     last_synced_at: dt.datetime | None = None
+    last_file_published_at: dt.datetime | None = None
     stale: bool = False
 
 
@@ -71,12 +72,14 @@ class ProductSearchItemOut(BaseModel):
     manufacturer: str | None = None
     brand: str | None = None
     image_url: str | None = None
+    has_local_image: bool = False
     image_checked: bool = False
     category_slug: str | None = None
     normalized_amount: Decimal | None = None
     normalized_unit: str | None = None
     pack_count: int = 1
     size_conflict: bool = False
+    price_ratio_suspect: bool = False
     similarity_score: float = Field(ge=0.0)
     min_price: Decimal | None = None
     max_price: Decimal | None = None
@@ -88,6 +91,7 @@ class ResolveImagesRequest(BaseModel):
 
 
 class ResolveImagesResponse(BaseModel):
+    fetch_enabled: bool = False
     images: dict[str, str | None] = Field(default_factory=dict)
 
 
@@ -103,12 +107,27 @@ class ProductPricesResponse(BaseModel):
     display_name: str
     manufacturer: str | None = None
     image_url: str | None = None
+    has_local_image: bool = False
     category_slug: str | None = None
     normalized_amount: Decimal | None = None
     normalized_unit: str | None = None
     pack_count: int = 1
     size_conflict: bool = False
+    price_ratio_suspect: bool = False
     prices: list[StorePriceOfferOut] = Field(default_factory=list)
+
+
+class StoreFreshnessOut(BaseModel):
+    store_id: int
+    chain_id: str
+    chain_name_he: str
+    sub_chain_id: str
+    sub_chain_name: str | None = None
+    store_code: str
+    name: str
+    city: str | None = None
+    last_file_published_at: dt.datetime | None = None
+    stale: bool
 
 
 class ChainFreshnessOut(BaseModel):
@@ -131,3 +150,4 @@ class SystemFreshnessResponse(BaseModel):
     checked_at: dt.datetime
     total_tracked_stores: int
     chains: list[ChainFreshnessOut]
+    stores: list[StoreFreshnessOut] = Field(default_factory=list)

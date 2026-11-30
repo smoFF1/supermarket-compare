@@ -205,9 +205,10 @@ def _extract_from_name_regex(item_name: str | None) -> SizeResult | None:
         amt = Decimal(m_single.group(1))
         base = _unit_token_to_base(m_single.group(2))
         if amt > 0 and base and base[0] in ("g", "ml"):
-            total = (amt * base[1]).quantize(Decimal("0.01"))
             u_cnt = _UNIT_COUNT_RE.search(txt)
             pack_count = int(u_cnt.group(1)) if u_cnt and int(u_cnt.group(1)) > 0 else 1
+            # SPEC Section 5.3: normalized_amount = total package content (unit count x single size)
+            total = (Decimal(pack_count) * amt * base[1]).quantize(Decimal("0.01"))
             return SizeResult(total, base[0], pack_count, "NAME_REGEX")
 
     m_units = _UNIT_COUNT_RE.search(txt)
@@ -260,12 +261,44 @@ def extract_package_size(
     if item_name:
         m_multi = _MULTIPACK_WT_RE.search(item_name)
         if m_multi and int(m_multi.group(1)) > 1:
+            cnt = int(m_multi.group(1))
+            per_unit = Decimal(m_multi.group(2))
+            m_base = _unit_token_to_base(m_multi.group(3))
+            if (
+                m_base
+                and m_base[0] == xml_res.normalized_unit
+                and xml_res.normalized_amount is not None
+            ):
+                single_amt = (per_unit * m_base[1]).quantize(Decimal("0.01"))
+                # If XML reported the single-unit weight instead of the multipack total, multiply by pack_count
+                total_amt = (
+                    (Decimal(cnt) * single_amt).quantize(Decimal("0.01"))
+                    if xml_res.normalized_amount == single_amt
+                    else xml_res.normalized_amount
+                )
+                return SizeResult(total_amt, xml_res.normalized_unit, cnt, xml_res.size_source)
             return SizeResult(
                 xml_res.normalized_amount,
                 xml_res.normalized_unit,
-                int(m_multi.group(1)),
+                cnt,
                 xml_res.size_source,
             )
+
+        rx_res = _extract_from_name_regex(item_name)
+        if (
+            rx_res is not None
+            and rx_res.pack_count > 1
+            and rx_res.normalized_unit == xml_res.normalized_unit
+            and rx_res.normalized_amount is not None
+            and xml_res.normalized_amount is not None
+        ):
+            single_from_rx = (rx_res.normalized_amount / Decimal(rx_res.pack_count)).quantize(Decimal("0.01"))
+            total_amt = (
+                rx_res.normalized_amount
+                if xml_res.normalized_amount == single_from_rx
+                else xml_res.normalized_amount
+            )
+            return SizeResult(total_amt, xml_res.normalized_unit, rx_res.pack_count, xml_res.size_source)
     return xml_res
 
 

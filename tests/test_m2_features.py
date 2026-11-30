@@ -15,6 +15,7 @@ from app.etl.loader import (
     ingest_stores_file,
     sync_store_coordinates,
 )
+from app.etl.normalize import ISRAEL_TZ
 from app.etl.parser import parse_price_full_xml, parse_stores_xml
 from app.main import app
 from app.worker import create_scheduler
@@ -108,8 +109,10 @@ def test_m2_promofull_badges_subchain_fallback_and_stale_api(
         encoding="utf-8",
     )
 
+    today_ymd = dt.datetime.now(ISRAEL_TZ).strftime("%Y%m%d")
+
     # Yohananof PriceFull uses SubChainID=000 while Stores XML used 001 -> fallback resolves store 73!
-    yoh_pf = tmp_path / "PriceFull7290803800003-000-073-20261130-040000.xml"
+    yoh_pf = tmp_path / f"PriceFull7290803800003-000-073-{today_ymd}-000500.xml"
     yoh_pf.write_text(
         "<Root><ChainID>7290803800003</ChainID><SubChainID>000</SubChainID><StoreID>073</StoreID>"
         "<Items><Item><PriceUpdateTime>2026-11-30T04:00:00</PriceUpdateTime>"
@@ -120,7 +123,7 @@ def test_m2_promofull_badges_subchain_fallback_and_stale_api(
     )
 
     # Shufersal Universe PriceFull uses SubChainID=002 while Stores XML used 8 -> fallback resolves store 124!
-    shuf_pf = tmp_path / "PriceFull7290027600007-002-124-20261130-040000.xml"
+    shuf_pf = tmp_path / f"PriceFull7290027600007-002-124-{today_ymd}-000500.xml"
     shuf_pf.write_text(
         "<Root><ChainID>7290027600007</ChainID><SubChainID>002</SubChainID><StoreID>124</StoreID>"
         "<Items><Item><PriceUpdateTime>2026-11-30T04:00:00</PriceUpdateTime>"
@@ -219,7 +222,8 @@ def test_product_image_local_disk_cache_and_lazy_fetch(
     from app.etl.images import JPEG_MAGIC, local_image_disk_path
 
     dsn = isolated_test_db
-    pf = tmp_path / "PriceFull7290058140886-001-050-20261130-120000.xml"
+    today_ymd = dt.datetime.now(ISRAEL_TZ).strftime("%Y%m%d")
+    pf = tmp_path / f"PriceFull7290058140886-001-050-{today_ymd}-000500.xml"
     pf.write_text(
         "<Root><ChainID>7290058140886</ChainID><SubChainID>001</SubChainID><StoreID>050</StoreID>"
         "<Items>"
@@ -239,14 +243,15 @@ def test_product_image_local_disk_cache_and_lazy_fetch(
         )
         assert ingest_price_full_file(conn, pf, cid).status == "SUCCESS"
 
-    # Point settings.raw_dir to isolated tmp_path so tests never touch real raw/_images
+    # Point settings.raw_dir to isolated tmp_path and explicitly opt into IMAGE_FETCH_ENABLED=True for fetch test
     fake_raw_dir = tmp_path / "raw_test"
     monkeypatch.setattr(get_settings(), "raw_dir", fake_raw_dir)
+    monkeypatch.setattr(get_settings(), "image_fetch_enabled", True)
 
     fake_jpeg = JPEG_MAGIC + (b"\x00" * 600)
     external_calls: list[str] = []
 
-    def _fake_download(_client, bc: str) -> tuple[bytes | None, bool]:  # noqa: ANN001
+    def _fake_download(_client, bc: str, fetcher=None) -> tuple[bytes | None, bool]:  # noqa: ANN001, ARG001
         external_calls.append(bc)
         if bc == "7290000042442":
             return fake_jpeg, True

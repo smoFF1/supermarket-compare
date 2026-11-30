@@ -2,8 +2,7 @@ import React, { useEffect, useState } from "react";
 
 interface ProductThumbnailProps {
   barcode: string;
-  imageUrl: string | null | undefined;
-  imageChecked?: boolean;
+  hasLocalImage?: boolean;
   displayName: string;
   categorySlug?: string | null;
   onZoom?: (src: string, title: string, barcode: string) => void;
@@ -243,8 +242,7 @@ const ICON_STYLES: Record<IconKind, { box: string; label: string; svg: React.Rea
 
 export default function ProductThumbnail({
   barcode,
-  imageUrl,
-  imageChecked,
+  hasLocalImage,
   displayName,
   categorySlug,
   onZoom,
@@ -253,16 +251,11 @@ export default function ProductThumbnail({
 
   useEffect(() => {
     setImgFailed(false);
-  }, [barcode, imageUrl]);
+  }, [barcode, hasLocalImage]);
 
-  // Known negative cache in DB -> skip <img> and show Category SVG Icon immediately
-  const knownMissing = Boolean(imageChecked && !imageUrl);
+  // Request /image ONLY when the backend confirmed the file already exists on local disk (zero console 404s)
   const localSrc =
-    !knownMissing && /^\d{8,13}$/.test(barcode)
-      ? imageUrl && imageUrl.startsWith("/api/")
-        ? imageUrl
-        : `/api/v1/products/${barcode}/image`
-      : null;
+    hasLocalImage && /^\d{8,13}$/.test(barcode) ? `/api/v1/products/${barcode}/image` : null;
 
   if (localSrc && !imgFailed) {
     return (
