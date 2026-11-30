@@ -241,7 +241,7 @@ def test_product_image_resolve_and_db_caching(
     def _fake_fetch(_client, bc: str) -> tuple[str | None, bool]:  # noqa: ANN001
         calls.append(bc)
         if bc == "7290000042442":
-            return "https://images.openfoodfacts.org/images/products/729/000/004/2442/front.200.jpg", True
+            return "https://img.rami-levy.co.il/product/7290000042442/large.jpg", True
         return None, True  # 404 cached as checked with image_url=None
 
     monkeypatch.setattr("app.api.v1.fetch_off_image_url", _fake_fetch)
@@ -264,4 +264,4 @@ def test_product_image_resolve_and_db_caching(
     assert r_search.status_code == 200
     milk = next(p for p in r_search.json()["products"] if p["barcode"] == "7290000042442")
     assert milk["image_checked"] is True
-    assert milk["image_url"].startswith("https://images.openfoodfacts.org/")
+    assert milk["image_url"].startswith("https://img.rami-levy.co.il/")

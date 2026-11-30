@@ -144,6 +144,7 @@ export default function App() {
   // Circled (!) promo indicator state: hover shows while over (!), click pins open until toggled/closed
   const [hoveredPromoKey, setHoveredPromoKey] = useState<string | null>(null);
   const [pinnedPromoKey, setPinnedPromoKey] = useState<string | null>(null);
+  const [zoomImage, setZoomImage] = useState<{ src: string; title: string; barcode: string } | null>(null);
   const searchSeqRef = useRef<number>(0);
 
   useEffect(() => {
@@ -152,6 +153,7 @@ export default function App() {
       if (ev.key === "Escape") {
         setPinnedPromoKey(null);
         setHoveredPromoKey(null);
+        setZoomImage(null);
       }
     };
     document.addEventListener("click", handleOutsideClick);
@@ -210,29 +212,6 @@ export default function App() {
       const items: ProductItem[] = data.products || [];
       if (seq !== searchSeqRef.current) return;
       setProducts(items);
-
-      // Asynchronously resolve Open Food Facts thumbnails for any unchecked barcodes in view
-      const unchecked = items.filter((p) => !p.image_checked).map((p) => p.barcode);
-      if (unchecked.length > 0) {
-        fetch("/api/v1/products/images/resolve", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ barcodes: unchecked }),
-        })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((resolved: { images?: Record<string, string | null> } | null) => {
-            if (!resolved?.images || seq !== searchSeqRef.current) return;
-            const map = resolved.images;
-            setProducts((prev) =>
-              prev.map((item) =>
-                item.barcode in map
-                  ? { ...item, image_url: map[item.barcode], image_checked: true }
-                  : item
-              )
-            );
-          })
-          .catch(() => {});
-      }
     } catch (err) {
       if (seq === searchSeqRef.current) {
         setErrorMsg(err instanceof Error ? err.message : "שגיאה בחיפוש מוצרים");
@@ -449,15 +428,17 @@ export default function App() {
           const sizeText = formatUnitLabel(prod.normalized_amount, prod.normalized_unit, prod.pack_count);
           return (
             <article key={prod.barcode} className="bg-white rounded-2xl shadow-sm border border-slate-200 p-4">
-              <div className="flex items-center gap-3 mb-2">
+              <div className="flex items-center gap-4 mb-3">
                 <ProductThumbnail
+                  barcode={prod.barcode}
                   imageUrl={prod.image_url}
                   displayName={prod.display_name}
                   categorySlug={prod.category_slug}
+                  onZoom={(src, title, barcode) => setZoomImage({ src, title, barcode })}
                 />
                 <div className="min-w-0 flex-1">
-                  <h2 className="font-bold text-base text-slate-900">{prod.display_name}</h2>
-                  <p className="text-xs text-slate-500">
+                  <h2 className="font-bold text-lg text-slate-900 leading-snug">{prod.display_name}</h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
                     ברקוד: <span className="font-mono">{prod.barcode}</span>
                     {prod.manufacturer ? ` · יצרן: ${prod.manufacturer}` : ""}
                     {sizeText ? ` · תכולה: ${sizeText}` : ""}
@@ -594,12 +575,50 @@ export default function App() {
         })}
       </main>
 
+      {zoomImage && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={zoomImage.title}
+          onClick={() => setZoomImage(null)}
+          className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-3xl shadow-2xl border border-slate-200 max-w-md w-full p-5 text-center"
+          >
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <div className="text-right min-w-0">
+                <h3 className="font-bold text-base text-slate-900 truncate">{zoomImage.title}</h3>
+                <p className="text-xs text-slate-500 font-mono">{zoomImage.barcode}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setZoomImage(null)}
+                aria-label="סגירת תמונה מוגדלת"
+                className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm shrink-0"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="w-72 h-72 sm:w-80 sm:h-80 mx-auto bg-white rounded-2xl border border-slate-100 p-3 flex items-center justify-center">
+              <img
+                src={zoomImage.src}
+                alt={zoomImage.title}
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-contain"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
       <footer className="mt-8 pt-4 border-t border-slate-200 text-xs text-slate-500 space-y-1">
         <p>
           הנתונים מתפרסמים על ידי רשתות השיווק בהתאם לתקנות קידום התחרות בענף המזון (שקיפות מחירים).
         </p>
         <p>
-          המחירים המוצגים משקפים מחירי מדף בסניף (לא משלוחים), מבצעי מועדון/אשראי מוחרגים מחישוב המחיר, אין התחייבות למלאי בפועל בסניף, והמרחקים מחושבים בקו אווירי. תמונות מוצרים באדיבות מאגר Open Food Facts (רישיון CC-BY-SA).
+          המחירים המוצגים משקפים מחירי מדף בסניף (לא משלוחים), מבצעי מועדון/אשראי מוחרגים מחישוב המחיר, אין התחייבות למלאי בפועל בסניף, והמרחקים מחושבים בקו אווירי. תמונות המוצרים מוצגות להמחשה בלבד (פרויקט פורטפוליו לימודי).
         </p>
       </footer>
     </div>

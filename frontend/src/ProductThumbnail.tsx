@@ -1,9 +1,11 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 
 interface ProductThumbnailProps {
+  barcode: string;
   imageUrl: string | null | undefined;
   displayName: string;
   categorySlug?: string | null;
+  onZoom?: (src: string, title: string, barcode: string) => void;
 }
 
 type IconKind =
@@ -46,14 +48,18 @@ function inferIconKind(displayName: string, categorySlug?: string | null): IconK
   ) {
     return "dairy";
   }
-  if (slug.includes("bread") || slug.includes("bakery") || /(לחם|פיתות|פיתה|לחמני|חלה|בגט|טורטי|קרקר|פריכיות)/.test(txt)) {
+  if (
+    slug.includes("bread") ||
+    slug.includes("bakery") ||
+    /(לחם|פיתות|פיתה|לחמני|חלה|בגט|טורטי|קרקר|פריכיות)/.test(txt)
+  ) {
     return "bakery";
   }
   if (
     slug.includes("meat") ||
     slug.includes("poultry") ||
     slug.includes("fish") ||
-    /(עוף|בשר|בקר|הודו|שניצל|נקניק|קבב|המבורגר|סלמון|פילה דג|אמנון|דنيס)/.test(txt)
+    /(עוף|בשר|בקר|הודו|שניצל|נקניק|קבב|המבורגר|סלמון|פילה דג|אמנון|דניס)/.test(txt)
   ) {
     return "meat";
   }
@@ -97,9 +103,9 @@ function inferIconKind(displayName: string, categorySlug?: string | null): IconK
 const ICON_STYLES: Record<IconKind, { box: string; label: string; svg: React.ReactNode }> = {
   milk: {
     box: "bg-sky-50 text-sky-600 border-sky-200",
-    label: "מוצר חלב",
+    label: "מוצרי חלב",
     svg: (
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="w-7 h-7">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" className="w-11 h-11">
         <path strokeLinecap="round" strokeLinejoin="round" d="M9 3h6l2 4v13a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V7l2-4Z" />
         <path strokeLinecap="round" strokeLinejoin="round" d="M7 7h10M10 3v4m4-4v4" />
       </svg>
@@ -109,7 +115,7 @@ const ICON_STYLES: Record<IconKind, { box: string; label: string; svg: React.Rea
     box: "bg-indigo-50 text-indigo-600 border-indigo-200",
     label: "גבינות ומעדנים",
     svg: (
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="w-7 h-7">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" className="w-11 h-11">
         <path strokeLinecap="round" strokeLinejoin="round" d="M3 11l9-6 9 6v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7Z" />
         <path strokeLinecap="round" strokeLinejoin="round" d="M3 11h18" />
         <circle cx="9" cy="15.5" r="1.2" fill="currentColor" />
@@ -121,7 +127,7 @@ const ICON_STYLES: Record<IconKind, { box: string; label: string; svg: React.Rea
     box: "bg-amber-50 text-amber-600 border-amber-200",
     label: "ביצים",
     svg: (
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="w-7 h-7">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" className="w-11 h-11">
         <path
           strokeLinecap="round"
           strokeLinejoin="round"
@@ -134,7 +140,7 @@ const ICON_STYLES: Record<IconKind, { box: string; label: string; svg: React.Rea
     box: "bg-orange-50 text-orange-600 border-orange-200",
     label: "לחם ומאפים",
     svg: (
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="w-7 h-7">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" className="w-11 h-11">
         <path
           strokeLinecap="round"
           strokeLinejoin="round"
@@ -146,9 +152,9 @@ const ICON_STYLES: Record<IconKind, { box: string; label: string; svg: React.Rea
   },
   grains: {
     box: "bg-yellow-50 text-yellow-700 border-yellow-200",
-    label: "דגנים, אורז ופסטה",
+    label: "דגנים ופסטה",
     svg: (
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="w-7 h-7">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" className="w-11 h-11">
         <path strokeLinecap="round" strokeLinejoin="round" d="M4 13h16a8 8 0 0 1-16 0Z" />
         <path strokeLinecap="round" strokeLinejoin="round" d="M8 9c1-2 3-2 4 0s3 2 4 0M9 20h6" />
       </svg>
@@ -156,9 +162,9 @@ const ICON_STYLES: Record<IconKind, { box: string; label: string; svg: React.Rea
   },
   pantry: {
     box: "bg-emerald-50 text-emerald-700 border-emerald-200",
-    label: "מזווה, שמנים ושימורים",
+    label: "מזווה ושימורים",
     svg: (
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="w-7 h-7">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" className="w-11 h-11">
         <rect x="6" y="6" width="12" height="14" rx="2.5" />
         <path strokeLinecap="round" d="M8 3.5h8M6 11h12M6 15.5h12" />
       </svg>
@@ -166,9 +172,9 @@ const ICON_STYLES: Record<IconKind, { box: string; label: string; svg: React.Rea
   },
   coffee: {
     box: "bg-stone-100 text-stone-700 border-stone-300",
-    label: "קפה, תה ותבלינים",
+    label: "קפה ותבלינים",
     svg: (
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="w-7 h-7">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" className="w-11 h-11">
         <path strokeLinecap="round" strokeLinejoin="round" d="M5 9h11v5a5.5 5.5 0 0 1-11 0V9Z" />
         <path strokeLinecap="round" strokeLinejoin="round" d="M16 10h2a2 2 0 0 1 0 4h-2M4 20h13" />
         <path strokeLinecap="round" d="M8.5 4.5v2M12.5 4.5v2" />
@@ -177,9 +183,9 @@ const ICON_STYLES: Record<IconKind, { box: string; label: string; svg: React.Rea
   },
   meat: {
     box: "bg-rose-50 text-rose-600 border-rose-200",
-    label: "בשר, עוף ודגים",
+    label: "בשר ודגים",
     svg: (
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="w-7 h-7">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" className="w-11 h-11">
         <path
           strokeLinecap="round"
           strokeLinejoin="round"
@@ -193,7 +199,7 @@ const ICON_STYLES: Record<IconKind, { box: string; label: string; svg: React.Rea
     box: "bg-green-50 text-green-600 border-green-200",
     label: "פירות וירקות",
     svg: (
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="w-7 h-7">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" className="w-11 h-11">
         <path
           strokeLinecap="round"
           strokeLinejoin="round"
@@ -207,7 +213,7 @@ const ICON_STYLES: Record<IconKind, { box: string; label: string; svg: React.Rea
     box: "bg-cyan-50 text-cyan-600 border-cyan-200",
     label: "משקאות",
     svg: (
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="w-7 h-7">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" className="w-11 h-11">
         <path strokeLinecap="round" strokeLinejoin="round" d="M10 3h4v3l2 3v10a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2V9l2-3V3Z" />
         <path strokeLinecap="round" d="M8 13h8" />
       </svg>
@@ -217,7 +223,7 @@ const ICON_STYLES: Record<IconKind, { box: string; label: string; svg: React.Rea
     box: "bg-teal-50 text-teal-600 border-teal-200",
     label: "ניקיון וטואלטיקה",
     svg: (
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="w-7 h-7">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" className="w-11 h-11">
         <path strokeLinecap="round" strokeLinejoin="round" d="M12 3.5S6.5 10.2 6.5 14.5a5.5 5.5 0 0 0 11 0C17.5 10.2 12 3.5 12 3.5Z" />
       </svg>
     ),
@@ -226,7 +232,7 @@ const ICON_STYLES: Record<IconKind, { box: string; label: string; svg: React.Rea
     box: "bg-slate-50 text-slate-500 border-slate-200",
     label: "מוצר ארוז",
     svg: (
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="w-7 h-7">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" className="w-11 h-11">
         <path strokeLinecap="round" strokeLinejoin="round" d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3Z" />
         <path strokeLinecap="round" strokeLinejoin="round" d="M12 12l8-4.5M12 12v9M12 12L4 7.5" />
       </svg>
@@ -235,27 +241,53 @@ const ICON_STYLES: Record<IconKind, { box: string; label: string; svg: React.Rea
 };
 
 export default function ProductThumbnail({
+  barcode,
   imageUrl,
   displayName,
   categorySlug,
+  onZoom,
 }: ProductThumbnailProps) {
-  const [imgFailed, setImgFailed] = useState(false);
+  // Deterministic studio packshot waterfall (Option B) -> falls back to Category SVG Icon (Option C)
+  const candidates = useMemo(() => {
+    const list: string[] = [];
+    if (imageUrl && !imageUrl.includes("openfoodfacts.org")) {
+      list.push(imageUrl);
+    }
+    if (/^\d{8,13}$/.test(barcode)) {
+      const rl = `https://img.rami-levy.co.il/product/${barcode}/large.jpg`;
+      const pz = `https://m.pricez.co.il/ProductPictures/${barcode}.jpg`;
+      if (!list.includes(rl)) list.push(rl);
+      if (!list.includes(pz)) list.push(pz);
+    }
+    return list;
+  }, [barcode, imageUrl]);
+
+  const [candidateIdx, setCandidateIdx] = useState(0);
 
   useEffect(() => {
-    setImgFailed(false);
-  }, [imageUrl]);
+    setCandidateIdx(0);
+  }, [candidates]);
 
-  if (imageUrl && !imgFailed) {
+  const activeSrc = candidateIdx < candidates.length ? candidates[candidateIdx] : null;
+
+  if (activeSrc) {
     return (
-      <div className="w-14 h-14 rounded-xl border border-slate-200 bg-white overflow-hidden shrink-0 flex items-center justify-center p-1">
+      <button
+        type="button"
+        onClick={() => onZoom?.(activeSrc, displayName, barcode)}
+        title="לחצו להגדלת תמונת המוצר"
+        aria-label={`הגדלת תמונה עבור ${displayName}`}
+        className="group relative w-24 h-24 sm:w-28 sm:h-28 rounded-2xl border border-slate-200 bg-white overflow-hidden shrink-0 flex items-center justify-center p-2 shadow-sm hover:border-blue-400 transition cursor-zoom-in"
+      >
         <img
-          src={imageUrl}
+          src={activeSrc}
           alt={displayName}
           loading="lazy"
-          onError={() => setImgFailed(true)}
-          className="w-full h-full object-contain"
+          referrerPolicy="no-referrer"
+          onError={() => setCandidateIdx((prev) => prev + 1)}
+          className="w-full h-full object-contain group-hover:scale-105 transition-transform duration-150"
         />
-      </div>
+      </button>
     );
   }
 
@@ -267,9 +299,10 @@ export default function ProductThumbnail({
       role="img"
       aria-label={style.label}
       title={style.label}
-      className={`w-14 h-14 rounded-xl border shrink-0 flex items-center justify-center ${style.box}`}
+      className={`w-24 h-24 sm:w-28 sm:h-28 rounded-2xl border shrink-0 flex flex-col items-center justify-center gap-1 p-2 text-center ${style.box}`}
     >
       {style.svg}
+      <span className="text-[11px] font-semibold leading-tight opacity-85">{style.label}</span>
     </div>
   );
 }

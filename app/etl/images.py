@@ -1,4 +1,4 @@
-"""Open Food Facts (CC-BY-SA) product image resolver by barcode."""
+"""Israeli supermarket studio packshot image resolver by barcode (with multi-CDN fallback)."""
 from __future__ import annotations
 
 import datetime as dt
@@ -8,57 +8,54 @@ from contextlib import nullcontext
 import httpx
 import psycopg
 
-OFF_USER_AGENT = (
-    "supermarket-compare-il/0.2 "
-    "(https://github.com/smoFF1; CC-BY-SA product thumbnail lookup)"
+PACKSHOT_USER_AGENT = "Mozilla/5.0 (compatible; supermarket-compare-il/0.2)"
+
+PACKSHOT_URL_TEMPLATES: tuple[str, ...] = (
+    "https://img.rami-levy.co.il/product/{barcode}/large.jpg",
+    "https://m.pricez.co.il/ProductPictures/{barcode}.jpg",
 )
-OFF_PRODUCT_URL = "https://world.openfoodfacts.org/api/v2/product/{barcode}"
 
 
-def fetch_off_image_url(client: httpx.Client, barcode: str) -> tuple[str | None, bool]:
-    """Query Open Food Facts for a single barcode.
+def fetch_packshot_image_url(client: httpx.Client, barcode: str) -> tuple[str | None, bool]:
+    """Check Israeli grocery packshot CDNs for a barcode.
 
     Returns (image_url_or_none, mark_as_checked).
-    - mark_as_checked is True on 200 or 404 (definitive answer), False on transient errors.
     """
     bc = barcode.strip()
     if not bc or not bc.isdigit():
         return None, True
-    try:
-        resp = client.get(
-            OFF_PRODUCT_URL.format(barcode=bc),
-            params={"fields": "code,image_front_small_url,image_front_url"},
-        )
-    except httpx.HTTPError:
-        return None, False
 
-    if resp.status_code == 404:
-        return None, True
-    if resp.status_code != 200:
-        return None, False
+    saw_transient_error = False
+    for tmpl in PACKSHOT_URL_TEMPLATES:
+        url = tmpl.format(barcode=bc)
+        try:
+            resp = client.head(url)
+            if resp.status_code == 405:
+                resp = client.get(url)
+        except httpx.HTTPError:
+            saw_transient_error = True
+            continue
 
-    try:
-        payload = resp.json()
-    except ValueError:
-        return None, False
+        ctype = (resp.headers.get("content-type") or "").lower()
+        if resp.status_code == 200 and ("image/" in ctype or not ctype):
+            return url, True
+        if resp.status_code >= 500 or resp.status_code == 429:
+            saw_transient_error = True
 
-    prod = payload.get("product")
-    if not isinstance(prod, dict):
-        return None, True
+    return None, (not saw_transient_error)
 
-    url = (prod.get("image_front_small_url") or prod.get("image_front_url") or "").strip()
-    if url.startswith("http://") or url.startswith("https://"):
-        return url[:500], True
-    return None, True
+
+# Backwards-compatible alias used by API / tests
+fetch_off_image_url = fetch_packshot_image_url
 
 
 def resolve_product_images(
     conn: psycopg.Connection,
     barcodes: list[str],
     client: httpx.Client | None = None,
-    delay_seconds: float = 0.15,
+    delay_seconds: float = 0.05,
 ) -> dict[str, str | None]:
-    """Return {barcode: image_url} for `barcodes`, querying Open Food Facts politely for unchecked rows."""
+    """Return {barcode: image_url} for `barcodes`, querying packshot CDNs for unchecked rows."""
     clean_bcs = list(dict.fromkeys(b.strip() for b in barcodes if b and b.strip()))
     if not clean_bcs:
         return {}
@@ -86,8 +83,8 @@ def resolve_product_images(
         nullcontext(client)
         if client is not None
         else httpx.Client(
-            headers={"User-Agent": OFF_USER_AGENT},
-            timeout=10.0,
+            headers={"User-Agent": PACKSHOT_USER_AGENT},
+            timeout=8.0,
             follow_redirects=True,
         )
     )
@@ -98,7 +95,7 @@ def resolve_product_images(
         for idx, bc in enumerate(unchecked):
             if idx > 0 and delay_seconds > 0:
                 time.sleep(delay_seconds)
-            img_url, mark_checked = fetch_off_image_url(http_client, bc)
+            img_url, mark_checked = fetch_packshot_image_url(http_client, bc)
             existing[bc] = img_url
             if mark_checked:
                 fetched_updates.append((img_url, now_utc, bc))

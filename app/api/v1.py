@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.db import get_db
-from app.etl.images import OFF_USER_AGENT, fetch_off_image_url
+from app.etl.images import PACKSHOT_USER_AGENT, fetch_off_image_url
 from app.etl.normalize import ISRAEL_TZ, normalize_search_text
 from app.schemas import (
     CategoryOut,
@@ -429,10 +429,10 @@ def resolve_product_images_endpoint(
 
     if unchecked:
         now_utc = dt.datetime.now(dt.timezone.utc)
-        with httpx.Client(headers={"User-Agent": OFF_USER_AGENT}, timeout=10.0, follow_redirects=True) as client:
+        with httpx.Client(headers={"User-Agent": PACKSHOT_USER_AGENT}, timeout=8.0, follow_redirects=True) as client:
             for idx, bc in enumerate(unchecked):
                 if idx > 0:
-                    time.sleep(0.12)
+                    time.sleep(0.04)
                 img_url, mark_checked = fetch_off_image_url(client, bc)
                 images_out[bc] = img_url
                 if mark_checked:
