@@ -17,6 +17,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    desc,
     func,
 )
 from sqlalchemy.dialects.postgresql import CHAR, JSONB
@@ -160,7 +161,7 @@ class StorePrice(Base):
 class PriceHistory(Base):
     __tablename__ = "price_history"
     __table_args__ = (
-        Index("idx_price_history_lookup", "barcode", "store_id", "recorded_at"),
+        Index("idx_price_history_lookup", "barcode", "store_id", desc("recorded_at")),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)

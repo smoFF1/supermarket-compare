@@ -682,7 +682,7 @@ def get_system_freshness(db: Session = Depends(get_db)) -> SystemFreshnessRespon
 
         # Price freshness is strictly determined by PriceFull runs + tracked fresh store share
         price_stale = _is_chain_stale(last_price, now_utc) or (tracked > 0 and pct < 95.0)
-        promo_stale = _is_chain_stale(last_promo, now_utc) if last_promo is not None else False
+        promo_stale = _is_chain_stale(last_promo, now_utc)
 
         chains_out.append(
             ChainFreshnessOut(

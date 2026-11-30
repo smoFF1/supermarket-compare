@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import hashlib
+import logging
 import re
 from dataclasses import dataclass
 from decimal import Decimal
@@ -24,6 +25,8 @@ from app.etl.parser import (
     parse_promo_full_xml,
     parse_stores_xml,
 )
+
+logger = logging.getLogger(__name__)
 
 REQUIRED_COORDS_COLUMNS = {"chain_id", "sub_chain_id", "store_code", "lat", "lng"}
 
@@ -189,6 +192,16 @@ def sync_store_coordinates(
                 raise ValueError(f"Unmatched store_coordinates.csv rows: {unmatched[:10]}")
 
         conn.commit()
+        if unmatched:
+            sample = ", ".join(f"{cid}:{sub}:{sc}" for cid, sub, sc in unmatched[:10])
+            extra = f" (+{len(unmatched) - 10} more)" if len(unmatched) > 10 else ""
+            logger.warning(
+                "sync_store_coordinates: %d/%d CSV store rows did not match any row in `stores` and remain untracked: %s%s",
+                len(unmatched),
+                len(coords),
+                sample,
+                extra,
+            )
         return updated
     except Exception:
         conn.rollback()

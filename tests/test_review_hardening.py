@@ -241,7 +241,7 @@ def test_empty_or_corrupt_promofull_preserves_existing_promos(
 
 
 def test_missing_or_invalid_coordinates_csv_preserves_tracked_stores(
-    isolated_test_db: str, tmp_path: Path  # noqa: F811
+    isolated_test_db: str, tmp_path: Path, caplog: pytest.LogCaptureFixture  # noqa: F811
 ) -> None:
     dsn = isolated_test_db
     with psycopg.connect(dsn) as conn:
@@ -275,6 +275,33 @@ def test_missing_or_invalid_coordinates_csv_preserves_tracked_stores(
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) FROM stores WHERE is_tracked = TRUE;")
             assert cur.fetchone()[0] == 2
+
+        # With strict_all_rows=False (default), partially unmatched rows succeed for matched stores AND log an explicit WARNING
+        partial_csv = tmp_path / "partial_unmatched.csv"
+        partial_csv.write_text(
+            "chain_id,sub_chain_id,store_code,lat,lng,source,match_quality\n"
+            "7290058140886,1,50,32.024538,34.798808,osm,precise\n"
+            "7290058140886,1,999,32.010000,34.780000,osm,precise\n",
+            encoding="utf-8",
+        )
+        with caplog.at_level(logging.WARNING, logger="app.etl.loader"):
+            updated = sync_store_coordinates(conn, partial_csv, strict_all_rows=False)
+        assert updated == 1
+        assert any(
+            "1/2 CSV store rows" in rec.getMessage() and "7290058140886:1:999" in rec.getMessage()
+            for rec in caplog.records
+        )
+
+
+def test_price_history_lookup_index_matches_desc_ddl() -> None:
+    from sqlalchemy.dialects import postgresql
+    from sqlalchemy.schema import CreateIndex
+
+    from app.models import PriceHistory
+
+    idx = next(i for i in PriceHistory.__table__.indexes if i.name == "idx_price_history_lookup")
+    ddl = str(CreateIndex(idx).compile(dialect=postgresql.dialect()))
+    assert "recorded_at DESC" in ddl
 
 
 def test_freshness_separates_pricefull_from_stores_and_privacy_headers_work(
@@ -333,11 +360,17 @@ def test_freshness_separates_pricefull_from_stores_and_privacy_headers_work(
     # Freshness MUST report is_stale=True even though Stores & PromoFull ran today
     r_fresh = client.get("/api/v1/system/freshness")
     assert r_fresh.status_code == 200
-    rl_fresh = {c["chain_id"]: c for c in r_fresh.json()["chains"]}["7290058140886"]
+    chains_by_cid = {c["chain_id"]: c for c in r_fresh.json()["chains"]}
+    rl_fresh = chains_by_cid["7290058140886"]
     assert rl_fresh["is_stale"] is True
     assert rl_fresh["is_promo_stale"] is False
     assert rl_fresh["last_promo_run"] is not None
     assert rl_fresh["last_stores_run"] is not None
+
+    # Chain with no PromoFull history at all (last_promo_run=None) MUST report is_promo_stale=True
+    yoh_fresh = chains_by_cid["7290803800003"]
+    assert yoh_fresh["last_promo_run"] is None
+    assert yoh_fresh["is_promo_stale"] is True
 
     # Lone lat without lng MUST fail with 422
     assert client.get("/api/v1/products/search?q=חלב&lat=32.0158").status_code == 422

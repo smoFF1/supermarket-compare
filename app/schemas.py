@@ -124,7 +124,7 @@ class ChainFreshnessOut(BaseModel):
     fresh_stores_count: int
     fresh_stores_pct: float
     is_stale: bool
-    is_promo_stale: bool = False
+    is_promo_stale: bool = True
 
 
 class SystemFreshnessResponse(BaseModel):
