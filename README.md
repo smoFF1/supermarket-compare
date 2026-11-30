@@ -11,10 +11,11 @@ A Mobile-First Hebrew (RTL) web application for comparing grocery prices across 
 
 ## Running Locally with Docker Compose
 
-1. Copy the example environment file:
+1. Create `.env` from `.env.example` if it does not already exist (never overwrites existing local settings):
    ```bash
-   cp .env.example .env
+   [ -f .env ] || cp .env.example .env
    ```
+   *(Local ports bind to `127.0.0.1` by default via `BIND_HOST=127.0.0.1`.)*
 2. Build and start PostgreSQL (`db`), FastAPI (`api`), the scheduled ETL worker (`worker`), and the Vite React UI (`frontend`):
    ```bash
    docker compose up -d --build

@@ -20,6 +20,7 @@ from app.etl.downloader import (
 )
 from app.etl.images import cache_product_images_to_disk
 from app.etl.loader import (
+    IngestionOutcome,
     ensure_active_v1_chains,
     ensure_chain,
     ingest_price_full_file,
@@ -40,7 +41,7 @@ logger = logging.getLogger(__name__)
 
 def inspect_item_status(samples_dir: Path) -> dict[str, dict[str, dict[str, int]]]:
     """Inspect <ItemStatus> value counts per chain across PriceFull and Price files in samples/."""
-    report: dict[str, dict[str, dict[str, int]]] = {}
+    report: dict[str, dict[str, dict[str, int]] ] = {}
     for chain_key in ["SHUFERSAL", "RAMI_LEVY", "YOHANANOF", "OSHER_AD", "VICTORY_NEW_SOURCE"]:
         cdir = samples_dir / chain_key
         if not cdir.is_dir():
@@ -68,32 +69,67 @@ def inspect_item_status(samples_dir: Path) -> dict[str, dict[str, dict[str, int]
     return report
 
 
-def _latest_files_by_store(
-    directory: Path,
+def _match_files_to_tracked_pairs(
+    candidate_paths: list[Path],
     pattern: re.Pattern[str],
     expected_chain_id: str,
-    tracked_codes: set[str],
-) -> dict[str, Path]:
+    tracked_pairs: set[tuple[str, str]],
+) -> dict[tuple[str, str], Path]:
+    """Map each tracked `(sub_chain_id, store_code)` to its newest matching file.
+
+    Matches exact `(sub_chain_id, store_code)` first, falling back to `(any_sub, store_code)`
+    only when `store_code` is unambiguous both in `tracked_pairs` and among `candidate_paths`.
+    """
     min_dt = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
-    best: dict[str, Path] = {}
-    if not directory.is_dir():
-        return best
-    for p in sorted(directory.iterdir()):
+    best_by_pair: dict[tuple[str, str], Path] = {}
+    for p in sorted(candidate_paths):
         if not p.is_file():
             continue
         m = pattern.match(p.name)
         if not m or m["chain"] != expected_chain_id:
             continue
+        sub_id = normalize_store_code(m["sub"])
         sc = normalize_store_code(m["store"])
-        if sc not in tracked_codes:
-            continue
-        prev = best.get(sc)
+        prev = best_by_pair.get((sub_id, sc))
         if prev is None or (parse_filename_published_at(p.name) or min_dt, p.name) >= (
             parse_filename_published_at(prev.name) or min_dt,
             prev.name,
         ):
-            best[sc] = p
-    return best
+            best_by_pair[(sub_id, sc)] = p
+
+    by_sc: dict[str, list[Path]] = collections.defaultdict(list)
+    for (_, sc), path in best_by_pair.items():
+        by_sc[sc].append(path)
+
+    tracked_sc_counts = collections.Counter(sc for _, sc in tracked_pairs)
+    resolved: dict[tuple[str, str], Path] = {}
+    for sub_id, sc in tracked_pairs:
+        exact = best_by_pair.get((sub_id, sc))
+        if exact is not None:
+            resolved[(sub_id, sc)] = exact
+        elif tracked_sc_counts[sc] == 1 and len(by_sc.get(sc, [])) == 1:
+            resolved[(sub_id, sc)] = by_sc[sc][0]
+    return resolved
+
+
+def evaluate_pipeline_health(outcomes: list[dict[str, object]], required_chains: tuple[str, ...] = ()) -> tuple[bool, float]:
+    """Return `(is_healthy, ok_ratio)` over all expected file outcomes."""
+    if not outcomes:
+        return False, 0.0
+    ok_cnt = sum(1 for o in outcomes if o.get("status") in ("SUCCESS", "SKIPPED_DUPLICATE"))
+    ratio = ok_cnt / len(outcomes)
+    if ratio < 0.95:
+        return False, ratio
+
+    # Ensure no required chain failed 100% of its files
+    for sk in required_chains:
+        cid = str(CHAINS_REGISTRY[sk]["chain_id"])
+        chain_outs = [o for o in outcomes if o.get("chain_id") == cid]
+        if not chain_outs:
+            return False, ratio
+        if not any(o.get("status") in ("SUCCESS", "SKIPPED_DUPLICATE") for o in chain_outs):
+            return False, ratio
+    return True, ratio
 
 
 def run_sync_stores(
@@ -104,6 +140,9 @@ def run_sync_stores(
     settings = get_settings()
     coords_csv = settings.data_dir / "store_coordinates.csv"
     cbs_csv = settings.data_dir / "cbs_localities.csv"
+    # Validate coordinates CSV upfront before mutating anything
+    load_store_coordinates_csv(coords_csv)
+
     downloader = IlSupermarketDownloader(raw_dir=settings.raw_dir)
     min_dt = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
     results: list[dict[str, object]] = []
@@ -117,36 +156,54 @@ def run_sync_stores(
 
     for scraper_key in chains:
         chain_id = str(CHAINS_REGISTRY[scraper_key]["chain_id"])
+        stores_path: Path | None = None
+
         if not skip_download:
             try:
-                downloader.download_stores(scraper_key)
+                dl_files = downloader.download_stores(scraper_key)
+                if dl_files:
+                    stores_path = dl_files[-1].path
             except Exception as exc:  # noqa: BLE001
                 results.append(
-                    {
-                        "chain_id": chain_id,
-                        "file_name": f"{scraper_key}:Stores",
-                        "file_type": "Stores",
-                        "status": "FAILED",
-                        "error_summary": f"DownloadError ({type(exc).__name__}): {exc}",
-                    }
+                    IngestionOutcome(
+                        chain_id=chain_id,
+                        file_name=f"{scraper_key}:Stores",
+                        file_type="Stores",
+                        status="FAILED",
+                        error_summary=f"DownloadError ({type(exc).__name__}): {exc}",
+                    ).__dict__
                 )
                 continue
+        else:
+            chain_raw_dir = settings.raw_dir / scraper_key
+            stores_files = sorted(
+                (p for p in chain_raw_dir.glob("Stores*") if p.is_file()) if chain_raw_dir.is_dir() else [],
+                key=lambda p: (parse_filename_published_at(p.name) or min_dt, p.name),
+            )
+            if stores_files:
+                stores_path = stores_files[-1]
 
-        chain_raw_dir = settings.raw_dir / scraper_key
-        stores_files = sorted(
-            (p for p in chain_raw_dir.glob("Stores*") if p.is_file()) if chain_raw_dir.is_dir() else [],
-            key=lambda p: (parse_filename_published_at(p.name) or min_dt, p.name),
-        )
-        if stores_files:
-            with get_psycopg_conn() as conn:
-                out = ingest_stores_file(
-                    conn,
-                    stores_files[-1],
-                    chain_id,
-                    cbs_csv=cbs_csv,
-                    coordinates_csv=coords_csv,
-                )
-                results.append(out.__dict__)
+        if stores_path is None:
+            results.append(
+                IngestionOutcome(
+                    chain_id=chain_id,
+                    file_name=f"{scraper_key}:Stores",
+                    file_type="Stores",
+                    status="MISSING_REMOTE_FILE",
+                    error_summary="No Stores XML file found",
+                ).__dict__
+            )
+            continue
+
+        with get_psycopg_conn() as conn:
+            out = ingest_stores_file(
+                conn,
+                stores_path,
+                chain_id,
+                cbs_csv=cbs_csv,
+                coordinates_csv=coords_csv,
+            )
+            results.append(out.__dict__)
 
     with get_psycopg_conn() as conn:
         sync_store_coordinates(conn, coords_csv)
@@ -167,7 +224,8 @@ def run_chain_pipeline(
     chain_id = str(meta["chain_id"])
 
     coords = load_store_coordinates_csv(coords_csv)
-    tracked_codes = {sc for (cid, _, sc) in coords if cid == chain_id}
+    tracked_pairs = {(sub_id, sc) for (cid, sub_id, sc) in coords if cid == chain_id}
+    sorted_pairs = sorted(tracked_pairs, key=lambda x: (int(x[0]) if x[0].isdigit() else 0, int(x[1]) if x[1].isdigit() else 0))
 
     with get_psycopg_conn() as conn:
         ensure_chain(conn, scraper_key)
@@ -179,56 +237,112 @@ def run_chain_pipeline(
     downloader = IlSupermarketDownloader(raw_dir=settings.raw_dir)
     results: list[dict[str, object]] = []
 
+    downloaded_stores: list[Path] = []
+    downloaded_daily: list[Path] = []
+
     if not skip_download:
         try:
             if need_stores:
-                downloader.download_stores(scraper_key)
+                downloaded_stores = [d.path for d in downloader.download_stores(scraper_key)]
             if include_promos:
-                downloader.download_daily_for_stores(scraper_key, tracked_codes)
+                downloaded_daily = [d.path for d in downloader.download_daily_for_stores(scraper_key, tracked_pairs)]
             else:
-                downloader.download_latest_price_full_for_stores(scraper_key, tracked_codes)
+                downloaded_daily = [
+                    d.path for d in downloader.download_latest_price_full_for_stores(scraper_key, tracked_pairs)
+                ]
         except Exception as exc:  # noqa: BLE001
-            results.append(
-                {
-                    "chain_id": chain_id,
-                    "file_name": f"{scraper_key}:download",
-                    "file_type": "Download",
-                    "status": "FAILED",
-                    "error_summary": f"{type(exc).__name__}: {exc}",
-                }
-            )
+            err_msg = f"DownloadError ({type(exc).__name__}): {exc}"
+            # Do NOT fall back to stale files on disk when download fails; emit explicit FAILED outcomes
+            if need_stores:
+                results.append(
+                    IngestionOutcome(chain_id, f"{scraper_key}:Stores", "Stores", "FAILED", error_summary=err_msg).__dict__
+                )
+            for sub_id, sc in sorted_pairs:
+                results.append(
+                    IngestionOutcome(
+                        chain_id, f"{scraper_key}:PriceFull:{sub_id}-{sc}", "PriceFull", "FAILED", error_summary=err_msg
+                    ).__dict__
+                )
+                if include_promos:
+                    results.append(
+                        IngestionOutcome(
+                            chain_id, f"{scraper_key}:PromoFull:{sub_id}-{sc}", "PromoFull", "FAILED", error_summary=err_msg
+                        ).__dict__
+                    )
+            return results
 
     chain_raw_dir = settings.raw_dir / scraper_key
     min_dt = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
 
     with get_psycopg_conn() as conn:
-        if need_stores and chain_raw_dir.is_dir():
-            stores_files = sorted(
-                (p for p in chain_raw_dir.glob("Stores*") if p.is_file()),
-                key=lambda p: (parse_filename_published_at(p.name) or min_dt, p.name),
-            )
-            if stores_files:
+        if need_stores:
+            if not skip_download:
+                stores_candidates = downloaded_stores
+            else:
+                stores_candidates = (
+                    sorted(
+                        (p for p in chain_raw_dir.glob("Stores*") if p.is_file()),
+                        key=lambda p: (parse_filename_published_at(p.name) or min_dt, p.name),
+                    )
+                    if chain_raw_dir.is_dir()
+                    else []
+                )
+            if stores_candidates:
                 out = ingest_stores_file(
-                    conn, stores_files[-1], chain_id, cbs_csv=cbs_csv, coordinates_csv=coords_csv
+                    conn, stores_candidates[-1], chain_id, cbs_csv=cbs_csv, coordinates_csv=coords_csv
                 )
                 results.append(out.__dict__)
+            else:
+                results.append(
+                    IngestionOutcome(
+                        chain_id, f"{scraper_key}:Stores", "Stores", "MISSING_REMOTE_FILE", error_summary="No Stores file"
+                    ).__dict__
+                )
 
         sync_store_coordinates(conn, coords_csv)
 
-        pf_by_store = _latest_files_by_store(
-            chain_raw_dir, PRICE_FULL_NAME_RE, chain_id, tracked_codes
+        candidate_files = (
+            downloaded_daily
+            if not skip_download
+            else (sorted(p for p in chain_raw_dir.iterdir() if p.is_file()) if chain_raw_dir.is_dir() else [])
         )
-        for sc in sorted(pf_by_store, key=lambda x: int(x) if x.isdigit() else x):
-            out = ingest_price_full_file(conn, pf_by_store[sc], chain_id)
-            results.append(out.__dict__)
+
+        pf_by_pair = _match_files_to_tracked_pairs(
+            candidate_files, PRICE_FULL_NAME_RE, chain_id, tracked_pairs
+        )
+        for pair in sorted_pairs:
+            p_path = pf_by_pair.get(pair)
+            if p_path is None:
+                results.append(
+                    IngestionOutcome(
+                        chain_id=chain_id,
+                        file_name=f"{scraper_key}:PriceFull:{pair[0]}-{pair[1]}",
+                        file_type="PriceFull",
+                        status="MISSING_REMOTE_FILE",
+                        error_summary="Store did not publish a PriceFull file on portal",
+                    ).__dict__
+                )
+            else:
+                results.append(ingest_price_full_file(conn, p_path, chain_id).__dict__)
 
         if include_promos:
-            pr_by_store = _latest_files_by_store(
-                chain_raw_dir, PROMO_FULL_NAME_RE, chain_id, tracked_codes
+            pr_by_pair = _match_files_to_tracked_pairs(
+                candidate_files, PROMO_FULL_NAME_RE, chain_id, tracked_pairs
             )
-            for sc in sorted(pr_by_store, key=lambda x: int(x) if x.isdigit() else x):
-                out = ingest_promo_full_file(conn, pr_by_store[sc], chain_id)
-                results.append(out.__dict__)
+            for pair in sorted_pairs:
+                pr_path = pr_by_pair.get(pair)
+                if pr_path is None:
+                    results.append(
+                        IngestionOutcome(
+                            chain_id=chain_id,
+                            file_name=f"{scraper_key}:PromoFull:{pair[0]}-{pair[1]}",
+                            file_type="PromoFull",
+                            status="MISSING_REMOTE_FILE",
+                            error_summary="Store did not publish a PromoFull file on portal",
+                        ).__dict__
+                    )
+                else:
+                    results.append(ingest_promo_full_file(conn, pr_path, chain_id).__dict__)
 
     return results
 
@@ -329,38 +443,40 @@ def main(argv: list[str] | None = None) -> int:
     p_is.add_argument("--samples-dir", default="samples")
 
     args = ap.parse_args(argv)
-    if args.cmd == "cache-images":
-        stats = run_cache_images(min_chains=args.min_chains, limit=args.limit)
-        print(json.dumps(stats, ensure_ascii=False, indent=2))
-        return 0
     if args.cmd == "run-chain":
         outcomes = run_chain_pipeline(args.chain, skip_download=args.skip_download)
         print(json.dumps(outcomes, ensure_ascii=False, indent=2, default=str))
-        failed = [o for o in outcomes if o["status"] == "FAILED"]
-        return 1 if failed else 0
+        healthy, _ = evaluate_pipeline_health(outcomes, required_chains=(args.chain,))
+        return 0 if healthy else 1
 
     if args.cmd == "sync-stores":
         outcomes = run_sync_stores(tuple(args.chains), skip_download=args.skip_download)
         print(json.dumps(outcomes, ensure_ascii=False, indent=2, default=str))
-        failed = [o for o in outcomes if o["status"] == "FAILED"]
-        return 1 if failed else 0
+        bad = [o for o in outcomes if o["status"] not in ("SUCCESS", "SKIPPED_DUPLICATE")]
+        return 1 if bad else 0
 
     if args.cmd == "run-daily":
+        chains_t = tuple(args.chains)
         outcomes = run_daily_pipeline(
-            tuple(args.chains),
+            chains_t,
             skip_download=args.skip_download,
             with_stores=args.with_stores,
         )
+        healthy, ratio = evaluate_pipeline_health(outcomes, required_chains=chains_t)
         summary = {
-            "total_files": len(outcomes),
+            "expected_files": len(outcomes),
+            "clean_ratio": round(ratio, 4),
+            "healthy": healthy,
             "by_status": dict(collections.Counter(str(o["status"]) for o in outcomes)),
             "outcomes": outcomes,
         }
         print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
-        if not outcomes:
-            return 1
-        ok_cnt = sum(1 for o in outcomes if o["status"] in ("SUCCESS", "SKIPPED_DUPLICATE"))
-        return 0 if (ok_cnt / len(outcomes)) >= 0.95 else 1
+        return 0 if healthy else 1
+
+    if args.cmd == "cache-images":
+        stats = run_cache_images(min_chains=args.min_chains, limit=args.limit)
+        print(json.dumps(stats, ensure_ascii=False, indent=2))
+        return 0
 
     if args.cmd == "inspect-item-status":
         rep = inspect_item_status(Path(args.samples_dir))

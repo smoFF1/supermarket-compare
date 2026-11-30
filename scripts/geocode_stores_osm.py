@@ -228,15 +228,7 @@ class NominatimGeocoder:
             addr_det = h.get("address") or {}
             is_precise = False
             if stage in ("structured_street", "freeform_street") and street_clean and has_num:
-                if "house_number" in addr_det or cat in ("building", "shop", "amenity", "office") or typ in (
-                    "house",
-                    "building",
-                    "supermarket",
-                    "retail",
-                    "commercial",
-                    "yes",
-                    "apartments",
-                ):
+                if "house_number" in addr_det or (cat == "shop" and typ == "supermarket"):
                     is_precise = True
             return {
                 "lat": lat,

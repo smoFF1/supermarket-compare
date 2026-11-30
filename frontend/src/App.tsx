@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import ProductThumbnail from "./ProductThumbnail";
 
 interface CityCentroid {
@@ -16,6 +16,7 @@ interface NearbyStore {
   name: string;
   address_raw: string | null;
   city: string | null;
+  match_quality?: string | null;
   distance_km: number | null;
   last_synced_at: string | null;
   stale: boolean;
@@ -37,6 +38,7 @@ interface StorePriceOffer {
   store_name: string;
   address_raw: string | null;
   city: string | null;
+  match_quality?: string | null;
   distance_km: number | null;
   price: string;
   price_per_100: string | null;
@@ -58,6 +60,7 @@ interface ProductItem {
   normalized_amount: string | null;
   normalized_unit: string | null;
   pack_count: number;
+  size_conflict?: boolean;
   store_prices: StorePriceOffer[];
 }
 
@@ -66,9 +69,12 @@ interface ChainFreshness {
   name_he: string;
   threshold_hours: number;
   last_successful_run: string | null;
+  last_promo_run?: string | null;
+  last_stores_run?: string | null;
   tracked_stores_count: number;
   fresh_stores_count: number;
   is_stale: boolean;
+  is_promo_stale?: boolean;
 }
 
 interface FreshnessInfo {
@@ -140,12 +146,16 @@ export default function App() {
   const [products, setProducts] = useState<ProductItem[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [initError, setInitError] = useState<string | null>(null);
+  const [geoError, setGeoError] = useState<string | null>(null);
 
   // Circled (!) promo indicator state: hover shows while over (!), click pins open until toggled/closed
   const [hoveredPromoKey, setHoveredPromoKey] = useState<string | null>(null);
   const [pinnedPromoKey, setPinnedPromoKey] = useState<string | null>(null);
   const [zoomImage, setZoomImage] = useState<{ src: string; title: string; barcode: string } | null>(null);
   const searchSeqRef = useRef<number>(0);
+  const searchAbortRef = useRef<AbortController | null>(null);
+  const initialCityLoadedRef = useRef<boolean>(false);
 
   useEffect(() => {
     const handleOutsideClick = () => setPinnedPromoKey(null);
@@ -164,35 +174,68 @@ export default function App() {
     };
   }, []);
 
-  useEffect(() => {
-    fetch("/api/v1/cities")
-      .then((r) => r.json())
-      .then((data: CityCentroid[]) => {
-        setCities(data);
-        const holon = data.find((c) => c.city_he === "חולון");
+  const loadInitData = useCallback(async () => {
+    setInitError(null);
+    try {
+      const [citiesRes, freshRes] = await Promise.all([
+        fetch("/api/v1/cities"),
+        fetch("/api/v1/system/freshness"),
+      ]);
+      if (!citiesRes.ok || !freshRes.ok) {
+        throw new Error("שגיאה בטעינת נתוני אתחול מהשרת");
+      }
+      const citiesData: CityCentroid[] = await citiesRes.json();
+      const freshData: FreshnessInfo = await freshRes.json();
+      setCities(citiesData);
+      setFreshness(freshData);
+      if (!initialCityLoadedRef.current) {
+        const holon = citiesData.find((c) => c.city_he === "חולון");
         if (holon) setCoords({ lat: holon.lat, lng: holon.lng });
-      })
-      .catch(() => {});
-
-    fetch("/api/v1/system/freshness")
-      .then((r) => r.json())
-      .then((data: FreshnessInfo) => setFreshness(data))
-      .catch(() => {});
+        initialCityLoadedRef.current = true;
+      }
+    } catch {
+      setInitError("לא ניתן לטעון את נתוני המערכת מהשרת כרגע. בדקו שהשרת פעיל ונסו שוב.");
+    }
   }, []);
 
   useEffect(() => {
-    fetch(`/api/v1/stores/nearby?lat=${coords.lat}&lng=${coords.lng}&radius_km=${radiusKm}`)
-      .then((r) => r.json())
+    void loadInitData();
+  }, [loadInitData]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const params = new URLSearchParams({ radius_km: String(radiusKm) });
+    fetch(`/api/v1/stores/nearby?${params.toString()}`, {
+      headers: {
+        "X-User-Lat": String(coords.lat),
+        "X-User-Lng": String(coords.lng),
+      },
+      signal: controller.signal,
+    })
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((data: NearbyStore[]) => setNearbyStores(data))
-      .catch(() => setNearbyStores([]));
+      .catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        setNearbyStores([]);
+      });
+    return () => controller.abort();
   }, [coords, radiusKm]);
 
   const runSearch = async (searchQuery: string) => {
     const trimmed = searchQuery.trim();
     if (!trimmed) {
+      searchAbortRef.current?.abort();
       setProducts([]);
+      setLoading(false);
       return;
     }
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+
     const seq = ++searchSeqRef.current;
     setLoading(true);
     setErrorMsg(null);
@@ -202,17 +245,22 @@ export default function App() {
       const params = new URLSearchParams({
         q: trimmed,
         limit: "30",
-        lat: String(coords.lat),
-        lng: String(coords.lng),
         radius_km: String(radiusKm),
       });
-      const res = await fetch(`/api/v1/products/search?${params.toString()}`);
+      const res = await fetch(`/api/v1/products/search?${params.toString()}`, {
+        headers: {
+          "X-User-Lat": String(coords.lat),
+          "X-User-Lng": String(coords.lng),
+        },
+        signal: controller.signal,
+      });
       if (!res.ok) throw new Error(`שגיאת שרת (${res.status})`);
       const data = await res.json();
       const items: ProductItem[] = data.products || [];
       if (seq !== searchSeqRef.current) return;
       setProducts(items);
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
       if (seq === searchSeqRef.current) {
         setErrorMsg(err instanceof Error ? err.message : "שגיאה בחיפוש מוצרים");
       }
@@ -224,22 +272,35 @@ export default function App() {
   };
 
   useEffect(() => {
-    runSearch(query);
+    void runSearch(query);
+    return () => searchAbortRef.current?.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [coords, radiusKm]);
 
   const handleCityChange = (cityName: string) => {
+    setGeoError(null);
     setSelectedCity(cityName);
     const found = cities.find((c) => c.city_he === cityName);
     if (found) setCoords({ lat: found.lat, lng: found.lng });
   };
 
   const handleUseBrowserGeo = () => {
-    if (!navigator.geolocation) return;
-    navigator.geolocation.getCurrentPosition((pos) => {
-      setSelectedCity("המיקום שלי");
-      setCoords({ lat: pos.coords.latitude, lng: pos.coords.longitude });
-    });
+    setGeoError(null);
+    if (!navigator.geolocation) {
+      setGeoError("הדפדפן אינו תומך באיתור מיקום אוטומטי — בחרו יישוב מהרשימה.");
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setGeoError(null);
+        setSelectedCity("המיקום שלי");
+        setCoords({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+      },
+      () => {
+        setGeoError("לא ניתן לקבל מיקום מהדפדפן (הרשאה נדחתה או תם הזמן) — ניתן לבחור יישוב מהרשימה.");
+      },
+      { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 }
+    );
   };
 
   const staleChains = freshness?.chains.filter((c) => c.is_stale) ?? [];
@@ -251,6 +312,22 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col max-w-3xl mx-auto px-4 py-5">
+      {initError && (
+        <div
+          role="alert"
+          className="mb-4 rounded-2xl bg-red-50 border border-red-300 p-4 text-sm text-red-900 shadow-sm flex items-center justify-between gap-3"
+        >
+          <span>{initError}</span>
+          <button
+            type="button"
+            onClick={() => void loadInitData()}
+            className="shrink-0 rounded-lg bg-red-800 hover:bg-red-900 text-white px-3 py-1.5 text-xs font-semibold transition"
+          >
+            נסה שוב
+          </button>
+        </div>
+      )}
+
       {staleChains.length > 0 && (
         <div
           role="alert"
@@ -339,6 +416,12 @@ export default function App() {
           </button>
         </div>
 
+        {geoError && (
+          <div role="alert" className="mt-3 rounded-xl bg-red-50 border border-red-200 p-2.5 text-xs text-red-800">
+            {geoError}
+          </div>
+        )}
+
         {nearbyStores.length === 0 ? (
           <div className="mt-3 rounded-xl bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900 flex items-center justify-between gap-2">
             <span>
@@ -365,7 +448,11 @@ export default function App() {
                 <span key={st.store_id} className="bg-slate-100 px-2.5 py-1 rounded-lg">
                   {formatChainAndFormat(st.chain_name_he, st.sub_chain_name)} — {st.name}
                   {st.address_raw && st.address_raw !== "unknown" ? ` (${st.address_raw})` : ""} ·{" "}
-                  {st.distance_km} ק"מ
+                  {st.distance_km !== null
+                    ? st.match_quality === "needs_manual_check"
+                      ? `~${st.distance_km} ק"מ (משוער)`
+                      : `${st.distance_km} ק"מ`
+                    : ""}
                 </span>
               ))}
             </div>
@@ -377,7 +464,7 @@ export default function App() {
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            runSearch(query);
+            void runSearch(query);
           }}
           className="flex gap-2"
         >
@@ -404,7 +491,7 @@ export default function App() {
               type="button"
               onClick={() => {
                 setQuery(preset);
-                runSearch(preset);
+                void runSearch(preset);
               }}
               className="text-xs bg-slate-100 hover:bg-slate-200 text-slate-800 px-3 py-1.5 rounded-full transition"
             >
@@ -438,11 +525,21 @@ export default function App() {
                   onZoom={(src, title, barcode) => setZoomImage({ src, title, barcode })}
                 />
                 <div className="min-w-0 flex-1">
-                  <h2 className="font-bold text-lg text-slate-900 leading-snug">{prod.display_name}</h2>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="font-bold text-lg text-slate-900 leading-snug">{prod.display_name}</h2>
+                    {prod.size_conflict && (
+                      <span
+                        title="הרשתות מפרסמות גודל אריזה שונה לברקוד זה, ולכן מחיר ליחידת מידה הוסתר"
+                        className="text-[11px] bg-amber-100 text-amber-900 border border-amber-300 px-2 py-0.5 rounded-full font-medium"
+                      >
+                        סתירת תכולה בין רשתות
+                      </span>
+                    )}
+                  </div>
                   <p className="text-xs text-slate-500 mt-0.5">
                     ברקוד: <span className="font-mono">{prod.barcode}</span>
                     {prod.manufacturer ? ` · יצרן: ${prod.manufacturer}` : ""}
-                    {sizeText ? ` · תכולה: ${sizeText}` : ""}
+                    {sizeText && !prod.size_conflict ? ` · תכולה: ${sizeText}` : ""}
                   </p>
                 </div>
               </div>
@@ -454,6 +551,7 @@ export default function App() {
                   {prod.store_prices.map((sp) => {
                     const promoItems = buildPromoList(sp);
                     const promoKey = `${prod.barcode}:${sp.store_id}`;
+                    const promoPopoverId = `promo-pop-${prod.barcode}-${sp.store_id}`;
                     const isPinned = pinnedPromoKey === promoKey;
                     const isHovered = hoveredPromoKey === promoKey;
                     const isPromoOpen = isPinned || isHovered;
@@ -482,6 +580,8 @@ export default function App() {
                                   type="button"
                                   aria-label={`הצגת מבצעים בסניף (${promoItems.length})`}
                                   aria-expanded={isPromoOpen}
+                                  aria-describedby={isPromoOpen ? promoPopoverId : undefined}
+                                  aria-controls={isPromoOpen ? promoPopoverId : undefined}
                                   onMouseEnter={() => setHoveredPromoKey(promoKey)}
                                   onMouseLeave={() =>
                                     setHoveredPromoKey((prev) => (prev === promoKey ? null : prev))
@@ -501,7 +601,9 @@ export default function App() {
 
                                 {isPromoOpen && (
                                   <div
-                                    role="tooltip"
+                                    id={promoPopoverId}
+                                    role={isPinned ? "dialog" : "tooltip"}
+                                    aria-label={`מבצעים בסניף ${sp.store_name}`}
                                     onClick={(e) => e.stopPropagation()}
                                     className={`absolute z-30 bottom-full mb-2 right-0 w-64 sm:w-72 rounded-xl bg-slate-900 text-white p-3 shadow-xl border border-slate-700 text-xs leading-relaxed ${
                                       isPinned ? "pointer-events-auto" : "pointer-events-none"
@@ -548,7 +650,13 @@ export default function App() {
                           </div>
 
                           <div className="flex flex-wrap items-center gap-1.5 mt-0.5 text-xs text-slate-500">
-                            {sp.distance_km !== null && <span>{sp.distance_km} ק"מ (קו אווירי)</span>}
+                            {sp.distance_km !== null && (
+                              <span>
+                                {sp.match_quality === "needs_manual_check"
+                                  ? `~${sp.distance_km} ק"מ (מיקום משוער)`
+                                  : `${sp.distance_km} ק"מ (קו אווירי)`}
+                              </span>
+                            )}
                             {sp.stale && (
                               <span className="bg-amber-100 text-amber-800 px-2 py-0.5 rounded font-medium">
                                 נתון ישן
@@ -559,7 +667,7 @@ export default function App() {
 
                         <div className="text-left shrink-0">
                           <div className="text-base font-bold text-slate-900">₪{Number(sp.price).toFixed(2)}</div>
-                          {sp.price_per_100 && prod.normalized_unit && (
+                          {sp.price_per_100 && prod.normalized_unit && !prod.size_conflict && (
                             <div className="text-xs text-slate-500">
                               ₪{Number(sp.price_per_100).toFixed(2)} ל-100{" "}
                               {prod.normalized_unit === "g" ? "גרם" : 'מ"ל'}

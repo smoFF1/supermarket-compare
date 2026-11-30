@@ -273,18 +273,18 @@ def resolve_product_canonical(
     observations: list[dict[str, object]],
 ) -> dict[str, object]:
     """Resolve canonical display_name and size across chains per SPEC v2.3 Sections 5.2 & 5.3."""
-    # 1. Canonical display_name: prefer non-truncating chains, majority vote, longest string tie-break
+    # 1. Canonical display_name: prefer non-truncating chains (SPEC v2.3), majority vote, longest string, lexical tie-break
     non_trunc = [o for o in observations if str(o["chain_id"]) in NON_TRUNCATING_CHAIN_IDS and o.get("raw_name")]
     pool = non_trunc if non_trunc else [o for o in observations if o.get("raw_name")]
     name_counts = collections.Counter(str(o["raw_name"]).strip() for o in pool if str(o["raw_name"]).strip())
     if name_counts:
-        display_name = max(name_counts.items(), key=lambda kv: (kv[1], len(kv[0])))[0]
+        display_name = max(name_counts.items(), key=lambda kv: (kv[1], len(kv[0]), kv[0]))[0]
     else:
         display_name = ""
 
-    # 2. Size majority vote across observations (prefer g/ml over unit; detect size_conflict)
+    # 2. Size majority vote across observations (prefer g/ml over unit; detect size_conflict; deterministic median representative)
     parsed_sizes: list[SizeResult] = []
-    for o in observations:
+    for o in sorted(observations, key=lambda x: str(x.get("chain_id") or "")):
         q_str = str(o["quantity"]) if o.get("quantity") is not None else ""
         sz = extract_package_size(
             q_str,
@@ -323,32 +323,35 @@ def resolve_product_canonical(
                         break
             if not placed:
                 buckets.append([s])
-        buckets.sort(key=lambda b: (-len(b), -max(x.pack_count for x in b)))
-        if len(buckets) > 1 and len(buckets[0]) == len(buckets[1]):
-            # Tie between contradictory g/ml sizes -> mark size_conflict = True
-            chosen = buckets[0][0]
-            return {
-                "display_name": display_name,
-                "normalized_amount": chosen.normalized_amount,
-                "normalized_unit": chosen.normalized_unit,
-                "pack_count": chosen.pack_count,
-                "size_source": chosen.size_source,
-                "size_conflict": True,
-            }
-        chosen = buckets[0][0]
-        # Also flag conflict if minority disagrees and total observations == 2 (handled above since 1==1)
+
+        for b in buckets:
+            b.sort(key=lambda x: (x.normalized_amount or Decimal(0), x.pack_count, x.size_source))
+
+        buckets.sort(
+            key=lambda b: (
+                -len(b),
+                -max(x.pack_count for x in b),
+                -(b[len(b) // 2].normalized_amount or Decimal(0)),
+                b[len(b) // 2].normalized_unit or "",
+            )
+        )
+        chosen = buckets[0][len(buckets[0]) // 2]
+        is_conflict = len(buckets) > 1 and len(buckets[0]) == len(buckets[1])
         return {
             "display_name": display_name,
             "normalized_amount": chosen.normalized_amount,
             "normalized_unit": chosen.normalized_unit,
             "pack_count": chosen.pack_count,
             "size_source": chosen.size_source,
-            "size_conflict": False,
+            "size_conflict": is_conflict,
         }
 
     # Unit-only candidates
     unit_counts = collections.Counter((s.normalized_amount, s.pack_count, s.size_source) for s in candidates)
-    (amt, pcnt, src), _ = max(unit_counts.items(), key=lambda kv: (kv[1], kv[0][1]))
+    (amt, pcnt, src), _ = max(
+        unit_counts.items(),
+        key=lambda kv: (kv[1], kv[0][1], kv[0][0] or Decimal(0), kv[0][2]),
+    )
     return {
         "display_name": display_name,
         "normalized_amount": amt,

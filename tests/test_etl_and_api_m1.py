@@ -1,14 +1,15 @@
 from __future__ import annotations
 
+import os
+import re
 from collections.abc import Generator
 from pathlib import Path
 
 import psycopg
 import pytest
-from alembic import command
-from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
 from app.config import PROJECT_ROOT, get_settings
@@ -18,22 +19,33 @@ from app.main import app
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 DATA_DIR = PROJECT_ROOT / "data"
-TEST_DB_NAME = "supermarket_test"
+TEST_DB_NAME = os.environ.get("SUPERMARKET_TEST_DB", f"supermarket_test_{os.getpid()}")
+
+
+def _assert_safe_test_db_name(db_name: str, active_db_name: str | None) -> None:
+    if not re.fullmatch(r"[a-zA-Z0-9_]+", db_name):
+        raise ValueError(f"Unsafe test database identifier: {db_name!r}")
+    if "test" not in db_name.lower() or db_name in {"postgres", "supermarket", active_db_name or ""}:
+        raise ValueError(
+            f"Refusing to create/drop database {db_name!r} (must contain 'test' and differ from active DB)"
+        )
 
 
 def _admin_dsn() -> str:
-    base = get_settings().psycopg_dsn
-    return base.rsplit("/", 1)[0] + "/postgres"
+    url = make_url(get_settings().psycopg_dsn).set(database="postgres")
+    return url.render_as_string(hide_password=False)
 
 
 def _test_sqlalchemy_url() -> str:
-    base = get_settings().database_url
-    return base.rsplit("/", 1)[0] + f"/{TEST_DB_NAME}"
+    base_url = make_url(get_settings().database_url)
+    _assert_safe_test_db_name(TEST_DB_NAME, base_url.database)
+    return base_url.set(database=TEST_DB_NAME).render_as_string(hide_password=False)
 
 
 def _test_psycopg_dsn() -> str:
-    base = get_settings().psycopg_dsn
-    return base.rsplit("/", 1)[0] + f"/{TEST_DB_NAME}"
+    base_url = make_url(get_settings().psycopg_dsn)
+    _assert_safe_test_db_name(TEST_DB_NAME, base_url.database)
+    return base_url.set(database=TEST_DB_NAME).render_as_string(hide_password=False)
 
 
 def _db_reachable() -> bool:
@@ -42,14 +54,29 @@ def _db_reachable() -> bool:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1;")
                 return cur.fetchone() is not None
-    except Exception:  # noqa: BLE001
-        return False
+    except psycopg.OperationalError as exc:
+        msg = str(exc).lower()
+        unreachable_markers = (
+            "connection refused",
+            "could not connect",
+            "network is unreachable",
+            "name or service not known",
+            "temporary failure in name resolution",
+            "timeout expired",
+            "operation not permitted",
+        )
+        if any(m in msg for m in unreachable_markers):
+            return False
+        raise
 
 
 @pytest.fixture()
 def isolated_test_db() -> Generator[str, None, None]:
     if not _db_reachable():
         pytest.skip("PostgreSQL container not reachable")
+
+    active_db = make_url(get_settings().database_url).database
+    _assert_safe_test_db_name(TEST_DB_NAME, active_db)
 
     with psycopg.connect(_admin_dsn(), autocommit=True) as conn:
         with conn.cursor() as cur:
@@ -72,6 +99,7 @@ def isolated_test_db() -> Generator[str, None, None]:
             ("m0001", "0001_initial_schema.py"),
             ("m0002", "0002_m2_stores_and_rejections.py"),
             ("m0003", "0003_product_images.py"),
+            ("m0004", "0004_review_hardening.py"),
         ):
             spec = importlib.util.spec_from_file_location(
                 mod_name, PROJECT_ROOT / "alembic" / "versions" / rel_file

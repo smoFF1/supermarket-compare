@@ -3,7 +3,7 @@ from __future__ import annotations
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import engine_from_config, pool, text
 
 from app.config import get_settings
 from app.models import Base
@@ -17,10 +17,13 @@ config.set_main_option("sqlalchemy.url", settings.database_url)
 
 target_metadata = Base.metadata
 
+# Arbitrary constant lock key so concurrent Alembic processes serialize cleanly
+ALEMBIC_ADVISORY_LOCK_ID = 729002026
+
 
 def include_object(object_, name, type_, reflected, compare_to):  # noqa: ARG001
-    # Ignore PostGIS internal tables such as spatial_ref_sys
-    if type_ == "table" and name in {"spatial_ref_sys", "topology", "layer"}:
+    # Ignore PostGIS internal tables and SQL views managed via raw DDL
+    if type_ == "table" and name in {"spatial_ref_sys", "topology", "layer", "v_current_prices"}:
         return False
     return True
 
@@ -51,6 +54,10 @@ def run_migrations_online() -> None:
             include_object=include_object,
         )
         with context.begin_transaction():
+            connection.execute(
+                text("SELECT pg_advisory_xact_lock(:lock_id)"),
+                {"lock_id": ALEMBIC_ADVISORY_LOCK_ID},
+            )
             context.run_migrations()
 
 

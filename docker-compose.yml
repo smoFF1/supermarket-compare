@@ -8,7 +8,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-supermarket}
       POSTGRES_DB: ${POSTGRES_DB:-supermarket}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "${BIND_HOST:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -24,18 +24,35 @@ services:
     container_name: supermarket-api
     restart: unless-stopped
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-supermarket}:${POSTGRES_PASSWORD:-supermarket}@db:5432/${POSTGRES_DB:-supermarket}
+      POSTGRES_USER: ${POSTGRES_USER:-supermarket}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-supermarket}
+      POSTGRES_DB: ${POSTGRES_DB:-supermarket}
+      POSTGRES_HOST: db
+      POSTGRES_PORT: "5432"
+      DATABASE_URL: ""
       RAW_DIR: /app/raw
       DATA_DIR: /app/data
       USE_PRICE_DELTAS: ${USE_PRICE_DELTAS:-false}
     ports:
-      - "8000:8000"
+      - "${BIND_HOST:-127.0.0.1}:8000:8000"
     volumes:
       - ./raw:/app/raw
       - ./data:/app/data
     depends_on:
       db:
         condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
 
   worker:
     build:
@@ -43,9 +60,14 @@ services:
       dockerfile: Dockerfile.api
     container_name: supermarket-worker
     restart: unless-stopped
-    command: ["sh", "-c", "alembic upgrade head && python -m app.worker"]
+    command: ["python", "-m", "app.worker"]
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-supermarket}:${POSTGRES_PASSWORD:-supermarket}@db:5432/${POSTGRES_DB:-supermarket}
+      POSTGRES_USER: ${POSTGRES_USER:-supermarket}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-supermarket}
+      POSTGRES_DB: ${POSTGRES_DB:-supermarket}
+      POSTGRES_HOST: db
+      POSTGRES_PORT: "5432"
+      DATABASE_URL: ""
       RAW_DIR: /app/raw
       DATA_DIR: /app/data
       USE_PRICE_DELTAS: ${USE_PRICE_DELTAS:-false}
@@ -55,6 +77,8 @@ services:
       - ./data:/app/data
     depends_on:
       db:
+        condition: service_healthy
+      api:
         condition: service_healthy
 
   frontend:
@@ -66,9 +90,10 @@ services:
     environment:
       VITE_API_PROXY_TARGET: http://api:8000
     ports:
-      - "5173:5173"
+      - "${BIND_HOST:-127.0.0.1}:5173:5173"
     depends_on:
-      - api
+      api:
+        condition: service_healthy
 
 volumes:
   pgdata:

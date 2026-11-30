@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
+import time
 from decimal import Decimal
 
-import time
-
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.responses import FileResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -64,6 +63,28 @@ def _is_chain_stale(last_ok: dt.datetime | None, now_utc: dt.datetime) -> bool:
     return (now_utc - last_ok).total_seconds() > threshold_hours * 3600.0
 
 
+def _resolve_geo_params(
+    lat: float | None,
+    lng: float | None,
+    x_user_lat: float | None,
+    x_user_lng: float | None,
+    require_coords: bool = False,
+) -> tuple[float | None, float | None]:
+    """Resolve user coordinates from privacy-preserving headers (`X-User-Lat`/`X-User-Lng`) or query params."""
+    eff_lat = lat if lat is not None else x_user_lat
+    eff_lng = lng if lng is not None else x_user_lng
+
+    if (eff_lat is None) != (eff_lng is None):
+        raise HTTPException(status_code=422, detail="יש לספק גם lat וגם lng יחד")
+    if require_coords and (eff_lat is None or eff_lng is None):
+        raise HTTPException(status_code=422, detail="חסרות קואורדינטות לחיפוש סניפים קרובים")
+    if eff_lat is not None and not (-90.0 <= eff_lat <= 90.0):
+        raise HTTPException(status_code=422, detail="ערך lat מחוץ לטווח החוקי")
+    if eff_lng is not None and not (-180.0 <= eff_lng <= 180.0):
+        raise HTTPException(status_code=422, detail="ערך lng מחוץ לטווח החוקי")
+    return eff_lat, eff_lng
+
+
 @router.get("/cities", response_model=list[CityCentroidOut])
 def list_cities() -> list[CityCentroidOut]:
     csv_path = get_settings().data_dir / "city_centroids.csv"
@@ -84,11 +105,16 @@ def list_cities() -> list[CityCentroidOut]:
 
 @router.get("/stores/nearby", response_model=list[NearbyStoreOut])
 def get_nearby_stores(
-    lat: float = Query(..., ge=-90.0, le=90.0),
-    lng: float = Query(..., ge=-180.0, le=180.0),
+    lat: float | None = Query(None, ge=-90.0, le=90.0),
+    lng: float | None = Query(None, ge=-180.0, le=180.0),
     radius_km: float = Query(5.0, ge=0.5, le=50.0),
+    x_user_lat: float | None = Header(None, alias="X-User-Lat"),
+    x_user_lng: float | None = Header(None, alias="X-User-Lng"),
     db: Session = Depends(get_db),
 ) -> list[NearbyStoreOut]:
+    eff_lat, eff_lng = _resolve_geo_params(lat, lng, x_user_lat, x_user_lng, require_coords=True)
+    assert eff_lat is not None and eff_lng is not None
+
     now_utc = dt.datetime.now(dt.timezone.utc)
     rows = db.execute(
         text(
@@ -122,7 +148,7 @@ def get_nearby_stores(
              LIMIT 60;
             """
         ),
-        {"lat": lat, "lng": lng, "radius_m": radius_km * 1000.0},
+        {"lat": eff_lat, "lng": eff_lng, "radius_m": radius_km * 1000.0},
     ).mappings()
 
     result: list[NearbyStoreOut] = []
@@ -171,6 +197,7 @@ def _fetch_prices_for_barcodes(
 
     sql = """
         SELECT v.barcode,
+               v.size_conflict,
                s.id AS store_id,
                s.chain_id,
                c.name_he AS chain_name_he,
@@ -180,6 +207,7 @@ def _fetch_prices_for_barcodes(
                s.name AS store_name,
                s.address_raw,
                s.city,
+               s.match_quality,
                CASE WHEN :has_geo AND s.location IS NOT NULL THEN
                  ROUND((ST_Distance(
                    s.location,
@@ -265,6 +293,7 @@ def _fetch_prices_for_barcodes(
     by_bc: dict[str, list[StorePriceOfferOut]] = {}
     for r in rows:
         seen = r["last_seen_at"]
+        is_conflict = bool(r["size_conflict"])
         promos = promos_by_pair.get((int(r["store_id"]), str(r["barcode"])), [])
         general_promos = [p for p in promos if not p.is_club_only]
         club_promos = [p for p in promos if p.is_club_only]
@@ -278,10 +307,20 @@ def _fetch_prices_for_barcodes(
             store_name=r["store_name"],
             address_raw=r["address_raw"],
             city=r["city"],
+            match_quality=r["match_quality"],
             distance_km=float(r["distance_km"]) if r["distance_km"] is not None else None,
             price=Decimal(str(r["price"])),
-            price_per_100=Decimal(str(r["price_per_100"])) if r["price_per_100"] is not None else None,
-            price_per_unit=Decimal(str(r["price_per_unit"])) if r["price_per_unit"] is not None else None,
+            # Suppress misleading unit price when chains disagree on package size (SPEC Section 5.3)
+            price_per_100=(
+                Decimal(str(r["price_per_100"]))
+                if (r["price_per_100"] is not None and not is_conflict)
+                else None
+            ),
+            price_per_unit=(
+                Decimal(str(r["price_per_unit"]))
+                if (r["price_per_unit"] is not None and not is_conflict)
+                else None
+            ),
             last_seen_at=seen,
             has_promo=bool(general_promos),
             has_club_promo=bool(club_promos),
@@ -300,8 +339,14 @@ def search_products(
     lat: float | None = Query(None, ge=-90.0, le=90.0),
     lng: float | None = Query(None, ge=-180.0, le=180.0),
     radius_km: float = Query(5.0, ge=0.5, le=50.0),
+    x_user_lat: float | None = Header(None, alias="X-User-Lat"),
+    x_user_lng: float | None = Header(None, alias="X-User-Lng"),
     db: Session = Depends(get_db),
 ) -> ProductSearchResponse:
+    eff_lat, eff_lng = _resolve_geo_params(lat, lng, x_user_lat, x_user_lng, require_coords=False)
+    has_geo = eff_lat is not None and eff_lng is not None
+    radius_m = radius_km * 1000.0
+
     norm_q = normalize_search_text(q)
     if not norm_q:
         return ProductSearchResponse(query=q, normalized_query="", matching_categories=[], products=[])
@@ -356,7 +401,20 @@ def search_products(
                  SELECT 1 FROM v_current_prices v
                  JOIN stores s ON s.id = v.store_id
                  JOIN chains c ON c.chain_id = s.chain_id
-                 WHERE v.barcode = p.barcode AND s.is_tracked = TRUE AND c.is_active = TRUE
+                 WHERE v.barcode = p.barcode
+                   AND s.is_tracked = TRUE
+                   AND c.is_active = TRUE
+                   AND (
+                     NOT :has_geo
+                     OR (
+                       s.location IS NOT NULL
+                       AND ST_DWithin(
+                             s.location,
+                             ST_SetSRID(ST_MakePoint(:lng, :lat), 4326)::geography,
+                             :radius_m
+                           )
+                     )
+                   )
                )
              ORDER BY rank_score DESC, p.barcode ASC
              LIMIT :limit;
@@ -368,12 +426,16 @@ def search_products(
             "like_q": f"%{norm_q}%",
             "prefix_q": f"{norm_q}%",
             "word_q": f"% {norm_q}%",
+            "has_geo": has_geo,
+            "lat": eff_lat if has_geo else 0.0,
+            "lng": eff_lng if has_geo else 0.0,
+            "radius_m": radius_m,
             "limit": limit,
         },
     ).mappings().all()
 
     barcodes = [r["barcode"] for r in prod_rows]
-    prices_map = _fetch_prices_for_barcodes(db, barcodes, lat=lat, lng=lng, radius_km=radius_km)
+    prices_map = _fetch_prices_for_barcodes(db, barcodes, lat=eff_lat, lng=eff_lng, radius_km=radius_km)
 
     items_out: list[ProductSearchItemOut] = []
     for r in prod_rows:
@@ -522,13 +584,16 @@ def get_product_prices(
     lat: float | None = Query(None, ge=-90.0, le=90.0),
     lng: float | None = Query(None, ge=-180.0, le=180.0),
     radius_km: float = Query(5.0, ge=0.5, le=50.0),
+    x_user_lat: float | None = Header(None, alias="X-User-Lat"),
+    x_user_lng: float | None = Header(None, alias="X-User-Lng"),
     db: Session = Depends(get_db),
 ) -> ProductPricesResponse:
+    eff_lat, eff_lng = _resolve_geo_params(lat, lng, x_user_lat, x_user_lng, require_coords=False)
     prod = db.execute(
         text(
             """
             SELECT barcode, display_name, manufacturer, image_url, category_slug,
-                   normalized_amount, normalized_unit, pack_count
+                   normalized_amount, normalized_unit, pack_count, size_conflict
               FROM products
              WHERE barcode = :bc;
             """
@@ -539,7 +604,7 @@ def get_product_prices(
         raise HTTPException(status_code=404, detail="המוצר לא נמצא")
 
     offers = _fetch_prices_for_barcodes(
-        db, [prod["barcode"]], lat=lat, lng=lng, radius_km=radius_km
+        db, [prod["barcode"]], lat=eff_lat, lng=eff_lng, radius_km=radius_km
     ).get(prod["barcode"], [])
     return ProductPricesResponse(
         barcode=prod["barcode"],
@@ -550,6 +615,7 @@ def get_product_prices(
         normalized_amount=prod["normalized_amount"],
         normalized_unit=prod["normalized_unit"],
         pack_count=prod["pack_count"],
+        size_conflict=bool(prod["size_conflict"]),
         prices=offers,
     )
 
@@ -571,9 +637,23 @@ def get_system_freshness(db: Session = Depends(get_db)) -> SystemFreshnessRespon
                      SELECT MAX(f.processed_at)
                        FROM ingestion_files f
                       WHERE f.chain_id = c.chain_id
-                        AND f.file_type IN ('PriceFull', 'PromoFull', 'Stores')
+                        AND f.file_type = 'PriceFull'
                         AND f.status = 'SUCCESS'
-                   ) AS last_successful_run,
+                   ) AS last_price_run,
+                   (
+                     SELECT MAX(f.processed_at)
+                       FROM ingestion_files f
+                      WHERE f.chain_id = c.chain_id
+                        AND f.file_type = 'PromoFull'
+                        AND f.status = 'SUCCESS'
+                   ) AS last_promo_run,
+                   (
+                     SELECT MAX(f.processed_at)
+                       FROM ingestion_files f
+                      WHERE f.chain_id = c.chain_id
+                        AND f.file_type = 'Stores'
+                        AND f.status = 'SUCCESS'
+                   ) AS last_stores_run,
                    COUNT(s.id) FILTER (WHERE s.is_tracked = TRUE) AS tracked_stores_count,
                    COUNT(s.id) FILTER (
                      WHERE s.is_tracked = TRUE
@@ -596,7 +676,14 @@ def get_system_freshness(db: Session = Depends(get_db)) -> SystemFreshnessRespon
         fresh = int(r["fresh_stores_count"] or 0)
         total_tracked += tracked
         pct = round(100.0 * fresh / tracked, 1) if tracked > 0 else 0.0
-        last_ok = r["last_successful_run"]
+        last_price = r["last_price_run"]
+        last_promo = r["last_promo_run"]
+        last_stores = r["last_stores_run"]
+
+        # Price freshness is strictly determined by PriceFull runs + tracked fresh store share
+        price_stale = _is_chain_stale(last_price, now_utc) or (tracked > 0 and pct < 95.0)
+        promo_stale = _is_chain_stale(last_promo, now_utc) if last_promo is not None else False
+
         chains_out.append(
             ChainFreshnessOut(
                 chain_id=r["chain_id"],
@@ -604,11 +691,14 @@ def get_system_freshness(db: Session = Depends(get_db)) -> SystemFreshnessRespon
                 scraper_key=r["scraper_key"],
                 publish_cadence_hours=r["publish_cadence_hours"],
                 threshold_hours=int(threshold_h),
-                last_successful_run=last_ok,
+                last_successful_run=last_price,
+                last_promo_run=last_promo,
+                last_stores_run=last_stores,
                 tracked_stores_count=tracked,
                 fresh_stores_count=fresh,
                 fresh_stores_pct=pct,
-                is_stale=_is_chain_stale(last_ok, now_utc),
+                is_stale=price_stale,
+                is_promo_stale=promo_stale,
             )
         )
 

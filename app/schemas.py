@@ -52,6 +52,7 @@ class StorePriceOfferOut(BaseModel):
     store_name: str
     address_raw: str | None = None
     city: str | None = None
+    match_quality: str | None = None
     distance_km: float | None = None
     price: Decimal
     price_per_100: Decimal | None = None
@@ -106,6 +107,7 @@ class ProductPricesResponse(BaseModel):
     normalized_amount: Decimal | None = None
     normalized_unit: str | None = None
     pack_count: int = 1
+    size_conflict: bool = False
     prices: list[StorePriceOfferOut] = Field(default_factory=list)
 
 
@@ -116,10 +118,13 @@ class ChainFreshnessOut(BaseModel):
     publish_cadence_hours: int | None = None
     threshold_hours: int = 48
     last_successful_run: dt.datetime | None = None
+    last_promo_run: dt.datetime | None = None
+    last_stores_run: dt.datetime | None = None
     tracked_stores_count: int
     fresh_stores_count: int
     fresh_stores_pct: float
     is_stale: bool
+    is_promo_stale: bool = False
 
 
 class SystemFreshnessResponse(BaseModel):

@@ -3,7 +3,9 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL, make_url
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -15,7 +17,13 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    database_url: str = "postgresql+psycopg://supermarket:supermarket@localhost:5432/supermarket"
+    postgres_user: str = "supermarket"
+    postgres_password: str = "supermarket"
+    postgres_host: str = "localhost"
+    postgres_port: int = 5432
+    postgres_db: str = "supermarket"
+    database_url: str = ""
+
     raw_dir: Path = PROJECT_ROOT / "raw"
     data_dir: Path = PROJECT_ROOT / "data"
     use_price_deltas: bool = False
@@ -24,9 +32,25 @@ class Settings(BaseSettings):
     llm_model: str = ""
     llm_api_key: str = ""
 
+    @model_validator(mode="after")
+    def _build_database_url(self) -> Settings:
+        if not self.database_url.strip():
+            self.database_url = URL.create(
+                drivername="postgresql+psycopg",
+                username=self.postgres_user,
+                password=self.postgres_password,
+                host=self.postgres_host,
+                port=self.postgres_port,
+                database=self.postgres_db,
+            ).render_as_string(hide_password=False)
+        return self
+
     @property
     def psycopg_dsn(self) -> str:
-        return self.database_url.replace("postgresql+psycopg://", "postgresql://", 1)
+        parsed = make_url(self.database_url)
+        if parsed.drivername.startswith("postgresql+"):
+            parsed = parsed.set(drivername="postgresql")
+        return parsed.render_as_string(hide_password=False)
 
 
 @lru_cache(maxsize=1)

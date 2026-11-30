@@ -11,6 +11,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
@@ -38,7 +39,14 @@ class Chain(Base):
 
 class Store(Base):
     __tablename__ = "stores"
-    __table_args__ = (UniqueConstraint("chain_id", "sub_chain_id", "store_code"),)
+    __table_args__ = (
+        UniqueConstraint("chain_id", "sub_chain_id", "store_code"),
+        CheckConstraint(
+            "match_quality IS NULL OR match_quality IN ('precise', 'needs_manual_check')",
+            name="ck_stores_match_quality",
+        ),
+        Index("idx_stores_location", "location", postgresql_using="gist"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     chain_id: Mapped[str] = mapped_column(String(20), ForeignKey("chains.chain_id"), nullable=False)
@@ -59,6 +67,9 @@ class Store(Base):
 
 class Category(Base):
     __tablename__ = "categories"
+    __table_args__ = (
+        CheckConstraint("default_unit IN ('g', 'ml', 'unit')", name="ck_categories_default_unit"),
+    )
 
     slug: Mapped[str] = mapped_column(String(80), primary_key=True)
     parent_slug: Mapped[str | None] = mapped_column(String(80), ForeignKey("categories.slug"), nullable=True)
@@ -68,6 +79,28 @@ class Category(Base):
 
 class Product(Base):
     __tablename__ = "products"
+    __table_args__ = (
+        CheckConstraint(
+            "normalized_unit IS NULL OR normalized_unit IN ('g', 'ml', 'unit')",
+            name="ck_products_normalized_unit",
+        ),
+        CheckConstraint(
+            "size_source IN ('XML_FIELDS', 'NAME_REGEX', 'NONE')",
+            name="ck_products_size_source",
+        ),
+        CheckConstraint(
+            "classification_status IN ('PENDING', 'DONE', 'NEEDS_REVIEW', 'FAILED')",
+            name="ck_products_classification_status",
+        ),
+        CheckConstraint("pack_count >= 1", name="ck_products_pack_count_positive"),
+        Index(
+            "idx_products_search_trgm",
+            "search_text",
+            postgresql_using="gin",
+            postgresql_ops={"search_text": "gin_trgm_ops"},
+        ),
+        Index("idx_products_category", "category_slug"),
+    )
 
     barcode: Mapped[str] = mapped_column(String(20), primary_key=True)
     display_name: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -93,6 +126,7 @@ class Product(Base):
 
 class ProductNameObservation(Base):
     __tablename__ = "product_name_observations"
+    __table_args__ = (Index("idx_product_name_obs_barcode", "barcode"),)
 
     chain_id: Mapped[str] = mapped_column(String(20), ForeignKey("chains.chain_id"), primary_key=True)
     barcode: Mapped[str] = mapped_column(
@@ -107,7 +141,10 @@ class ProductNameObservation(Base):
 
 class StorePrice(Base):
     __tablename__ = "store_prices"
-    __table_args__ = (CheckConstraint("price > 0", name="ck_store_prices_positive"),)
+    __table_args__ = (
+        CheckConstraint("price > 0", name="ck_store_prices_positive"),
+        Index("idx_store_prices_barcode_price", "barcode", "price"),
+    )
 
     store_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("stores.id", ondelete="CASCADE"), primary_key=True
@@ -122,6 +159,9 @@ class StorePrice(Base):
 
 class PriceHistory(Base):
     __tablename__ = "price_history"
+    __table_args__ = (
+        Index("idx_price_history_lookup", "barcode", "store_id", "recorded_at"),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     store_id: Mapped[int] = mapped_column(
@@ -144,6 +184,8 @@ class StorePromoFlag(Base):
     store_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("stores.id", ondelete="CASCADE"), primary_key=True
     )
+    # Intentionally no FK to products(barcode) per SPEC v2.3 Section 4:
+    # PromoFull files often reference chain-wide barcodes not stocked in this store's PriceFull.
     barcode: Mapped[str] = mapped_column(String(20), primary_key=True)
     promo_id: Mapped[str] = mapped_column(String(50), primary_key=True)
     club_id: Mapped[str] = mapped_column(String(100), nullable=False, default="0")
@@ -154,7 +196,17 @@ class StorePromoFlag(Base):
 
 class IngestionFile(Base):
     __tablename__ = "ingestion_files"
-    __table_args__ = (UniqueConstraint("chain_id", "file_name", "file_hash"),)
+    __table_args__ = (
+        UniqueConstraint("chain_id", "file_name", "file_hash"),
+        CheckConstraint(
+            "file_type IN ('Stores', 'PriceFull', 'PromoFull', 'Price', 'Promo')",
+            name="ck_ingestion_files_type",
+        ),
+        CheckConstraint(
+            "status IN ('SUCCESS', 'FAILED', 'PARTIAL')",
+            name="ck_ingestion_files_status",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     chain_id: Mapped[str] = mapped_column(String(20), ForeignKey("chains.chain_id"), nullable=False)
@@ -171,6 +223,7 @@ class IngestionFile(Base):
     rejected_short_code_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     rejected_invalid_check_digit_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     rejected_nonpositive_price_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    xml_recover_errors: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     error_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     processed_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

@@ -25,13 +25,15 @@ from app.etl.parser import (
     parse_stores_xml,
 )
 
+REQUIRED_COORDS_COLUMNS = {"chain_id", "sub_chain_id", "store_code", "lat", "lng"}
+
 
 @dataclass
 class IngestionOutcome:
     chain_id: str
     file_name: str
     file_type: str
-    status: str  # SKIPPED_DUPLICATE / SKIPPED_UNTRACKED_STORE / SUCCESS / FAILED
+    status: str  # SKIPPED_DUPLICATE / SKIPPED_UNTRACKED_STORE / SUCCESS / FAILED / MISSING_REMOTE_FILE
     rows_read: int = 0
     rows_loaded: int = 0
     rows_rejected: int = 0
@@ -40,6 +42,7 @@ class IngestionOutcome:
     rejected_short_code_count: int = 0
     rejected_invalid_check_digit_count: int = 0
     rejected_nonpositive_price_count: int = 0
+    xml_recover_errors: int = 0
     price_changes_logged: int = 0
     error_summary: str | None = None
 
@@ -89,45 +92,65 @@ def ensure_active_v1_chains(conn: psycopg.Connection) -> list[str]:
 def load_store_coordinates_csv(
     csv_path: Path,
 ) -> dict[tuple[str, str, str], tuple[float, float, str, str | None]]:
-    if not csv_path.exists():
-        return {}
+    """Validate and parse `store_coordinates.csv`. Raises on missing/empty/malformed CSV."""
+    if not csv_path.is_file():
+        raise FileNotFoundError(f"Store coordinates CSV does not exist: {csv_path}")
+
     coords: dict[tuple[str, str, str], tuple[float, float, str, str | None]] = {}
     with csv_path.open("r", encoding="utf-8") as fh:
-        for row in csv.DictReader(fh):
+        reader = csv.DictReader(fh)
+        headers = {h.strip() for h in (reader.fieldnames or []) if h}
+        missing_cols = REQUIRED_COORDS_COLUMNS - headers
+        if missing_cols:
+            raise ValueError(
+                f"Store coordinates CSV {csv_path} missing required columns: {sorted(missing_cols)}"
+            )
+
+        for idx, row in enumerate(reader, start=2):
             chain_id = (row.get("chain_id") or "").strip()
-            sub_id = normalize_store_code(row.get("sub_chain_id") or "1")
+            sub_id = normalize_store_code(row.get("sub_chain_id") or "")
             store_code = normalize_store_code(row.get("store_code") or "")
-            if not chain_id or not store_code:
-                continue
-            lat = float(row["lat"])
-            lng = float(row["lng"])
+            if not chain_id or not (row.get("store_code") or "").strip():
+                raise ValueError(f"Invalid empty chain_id/store_code at {csv_path}:{idx}")
+            try:
+                lat = float(row["lat"])
+                lng = float(row["lng"])
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid lat/lng at {csv_path}:{idx}: {exc}") from exc
+
+            if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+                raise ValueError(f"Out-of-bounds coordinates ({lat}, {lng}) at {csv_path}:{idx}")
+
             source = (row.get("source") or "manual").strip()[:30]
             mq_raw = (row.get("match_quality") or "").strip()[:30]
+            if mq_raw and mq_raw not in ("precise", "needs_manual_check"):
+                raise ValueError(f"Invalid match_quality '{mq_raw}' at {csv_path}:{idx}")
             match_quality = mq_raw or None
             coords[(chain_id, sub_id, store_code)] = (lat, lng, source, match_quality)
+
+    if not coords:
+        raise ValueError(f"Store coordinates CSV {csv_path} contains zero store rows")
     return coords
 
 
-def sync_store_coordinates(conn: psycopg.Connection, coordinates_csv: Path) -> int:
-    """Apply data/store_coordinates.csv: strictly stores in this CSV get is_tracked = TRUE."""
+def sync_store_coordinates(
+    conn: psycopg.Connection,
+    coordinates_csv: Path,
+    strict_all_rows: bool = False,
+) -> int:
+    """Validate `store_coordinates.csv` up front, then atomically sync `is_tracked` and coordinates."""
     coords = load_store_coordinates_csv(coordinates_csv)
-    updated = 0
-    with conn.cursor() as cur:
-        cur.execute("UPDATE stores SET is_tracked = FALSE;")
-        for (chain_id, sub_id, store_code), (lat, lng, source, match_quality) in coords.items():
-            cur.execute(
-                """
-                UPDATE stores
-                   SET location = ST_SetSRID(ST_MakePoint(%s, %s), 4326)::geography,
-                       coord_source = %s,
-                       match_quality = %s,
-                       is_tracked = TRUE
-                 WHERE chain_id = %s AND sub_chain_id = %s AND store_code = %s;
-                """,
-                (lng, lat, source, match_quality, chain_id, sub_id, store_code),
-            )
-            if cur.rowcount == 0:
-                # Fallback when store_code is unique within chain_id
+    csv_chains = sorted({cid for (cid, _, _) in coords})
+
+    try:
+        updated = 0
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM stores WHERE chain_id = ANY(%s);", (csv_chains,))
+            existing_store_rows = int(cur.fetchone()[0])
+
+            cur.execute("UPDATE stores SET is_tracked = FALSE;")
+            unmatched: list[tuple[str, str, str]] = []
+            for (chain_id, sub_id, store_code), (lat, lng, source, match_quality) in coords.items():
                 cur.execute(
                     """
                     UPDATE stores
@@ -135,14 +158,41 @@ def sync_store_coordinates(conn: psycopg.Connection, coordinates_csv: Path) -> i
                            coord_source = %s,
                            match_quality = %s,
                            is_tracked = TRUE
-                     WHERE chain_id = %s AND store_code = %s
-                       AND (SELECT COUNT(*) FROM stores s2 WHERE s2.chain_id = %s AND s2.store_code = %s) = 1;
+                     WHERE chain_id = %s AND sub_chain_id = %s AND store_code = %s;
                     """,
-                    (lng, lat, source, match_quality, chain_id, store_code, chain_id, store_code),
+                    (lng, lat, source, match_quality, chain_id, sub_id, store_code),
                 )
-            updated += cur.rowcount
-    conn.commit()
-    return updated
+                matched = cur.rowcount
+                if matched == 0:
+                    cur.execute(
+                        """
+                        UPDATE stores
+                           SET location = ST_SetSRID(ST_MakePoint(%s, %s), 4326)::geography,
+                               coord_source = %s,
+                               match_quality = %s,
+                               is_tracked = TRUE
+                         WHERE chain_id = %s AND store_code = %s
+                           AND (SELECT COUNT(*) FROM stores s2 WHERE s2.chain_id = %s AND s2.store_code = %s) = 1;
+                        """,
+                        (lng, lat, source, match_quality, chain_id, store_code, chain_id, store_code),
+                    )
+                    matched = cur.rowcount
+                if matched == 0:
+                    unmatched.append((chain_id, sub_id, store_code))
+                updated += matched
+
+            if existing_store_rows > 0 and updated == 0:
+                raise ValueError(
+                    f"Zero stores matched {coordinates_csv} despite {existing_store_rows} stores in DB"
+                )
+            if strict_all_rows and unmatched:
+                raise ValueError(f"Unmatched store_coordinates.csv rows: {unmatched[:10]}")
+
+        conn.commit()
+        return updated
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def _already_ingested(conn: psycopg.Connection, chain_id: str, file_name: str, file_hash: str) -> bool:
@@ -164,7 +214,7 @@ def _resolve_tracked_store_id(
     store_code: str,
 ) -> int | None:
     """Resolve tracked store_id: primary match (chain_id, sub_chain_id, store_code),
-    falling back to (chain_id, store_code) when store_code is unique within chain_id."""
+    falling back to (chain_id, store_code) only when store_code is unique within chain_id."""
     cur.execute(
         """
         SELECT id, is_tracked FROM stores
@@ -207,6 +257,9 @@ def ingest_stores_file(
     published_at = parse_filename_published_at(file_name)
     try:
         records = parse_stores_xml(file_path, cbs_map=cbs_map, fallback_chain_id=chain_id)
+        if not records:
+            raise ValueError(f"Stores XML {file_name} yielded 0 store records")
+
         with conn.cursor() as cur:
             for st in records:
                 cid = st.chain_id or chain_id
@@ -238,12 +291,14 @@ def ingest_stores_file(
                   (chain_id, file_name, file_type, file_published_at, file_hash, status,
                    rows_read, rows_loaded, rows_rejected, invalid_ean13_check_count,
                    rejected_weighted_count, rejected_short_code_count,
-                   rejected_invalid_check_digit_count, rejected_nonpositive_price_count)
-                VALUES (%s, %s, 'Stores', %s, %s, 'SUCCESS', %s, %s, 0, 0, 0, 0, 0, 0)
+                   rejected_invalid_check_digit_count, rejected_nonpositive_price_count,
+                   xml_recover_errors)
+                VALUES (%s, %s, 'Stores', %s, %s, 'SUCCESS', %s, %s, 0, 0, 0, 0, 0, 0, 0)
                 ON CONFLICT (chain_id, file_name, file_hash) DO UPDATE
                   SET status = 'SUCCESS',
                       rows_read = EXCLUDED.rows_read,
                       rows_loaded = EXCLUDED.rows_loaded,
+                      error_summary = NULL,
                       processed_at = NOW();
                 """,
                 (chain_id, file_name, published_at, file_hash, len(records), len(records)),
@@ -325,6 +380,12 @@ def ingest_price_full_file(
                     rejected_short_code_count=parsed.rejected_short_code_count,
                     rejected_invalid_check_digit_count=parsed.rejected_invalid_check_digit_count,
                     rejected_nonpositive_price_count=parsed.rejected_nonpositive_price_count,
+                    xml_recover_errors=parsed.recover_errors,
+                )
+
+            if parsed.rows_loaded == 0:
+                raise ValueError(
+                    f"PriceFull {file_name} yielded 0 valid items (read={parsed.rows_read}, recover_errors={parsed.recover_errors})"
                 )
 
             cur.execute(
@@ -375,7 +436,6 @@ def ingest_price_full_file(
                         )
                     )
 
-            # Track barcodes whose per-chain observation is new or changed so reconciliation is incremental
             cur.execute(
                 """
                 CREATE TEMP TABLE tmp_obs_diff ON COMMIT DROP AS
@@ -425,7 +485,7 @@ def ingest_price_full_file(
                 (effective_chain, seen_at),
             )
 
-            # 3. Reconcile canonical display_name, size, size_conflict, and search_text for changed observations
+            # 3. Reconcile canonical display_name, size, size_conflict, and search_text deterministically
             cur.execute(
                 """
                 UPDATE products p
@@ -452,7 +512,8 @@ def ingest_price_full_file(
                  WHERE o.barcode IN (
                    SELECT d.barcode FROM tmp_obs_diff d
                     WHERE (SELECT COUNT(*) FROM product_name_observations o2 WHERE o2.barcode = d.barcode) > 1
-                 );
+                 )
+                 ORDER BY o.barcode ASC, o.chain_id ASC;
                 """
             )
             multi_obs: dict[str, list[dict[str, object]]] = {}
@@ -561,8 +622,9 @@ def ingest_price_full_file(
                   (chain_id, file_name, file_type, file_published_at, file_hash, status,
                    rows_read, rows_loaded, rows_rejected, invalid_ean13_check_count,
                    rejected_weighted_count, rejected_short_code_count,
-                   rejected_invalid_check_digit_count, rejected_nonpositive_price_count)
-                VALUES (%s, %s, 'PriceFull', %s, %s, 'SUCCESS', %s, %s, %s, %s, %s, %s, %s, %s)
+                   rejected_invalid_check_digit_count, rejected_nonpositive_price_count,
+                   xml_recover_errors)
+                VALUES (%s, %s, 'PriceFull', %s, %s, 'SUCCESS', %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (chain_id, file_name, file_hash) DO UPDATE
                   SET status = 'SUCCESS',
                       rows_read = EXCLUDED.rows_read,
@@ -573,6 +635,8 @@ def ingest_price_full_file(
                       rejected_short_code_count = EXCLUDED.rejected_short_code_count,
                       rejected_invalid_check_digit_count = EXCLUDED.rejected_invalid_check_digit_count,
                       rejected_nonpositive_price_count = EXCLUDED.rejected_nonpositive_price_count,
+                      xml_recover_errors = EXCLUDED.xml_recover_errors,
+                      error_summary = NULL,
                       processed_at = NOW();
                 """,
                 (
@@ -588,6 +652,7 @@ def ingest_price_full_file(
                     parsed.rejected_short_code_count,
                     parsed.rejected_invalid_check_digit_count,
                     parsed.rejected_nonpositive_price_count,
+                    parsed.recover_errors,
                 ),
             )
         conn.commit()
@@ -604,6 +669,7 @@ def ingest_price_full_file(
             rejected_short_code_count=parsed.rejected_short_code_count,
             rejected_invalid_check_digit_count=parsed.rejected_invalid_check_digit_count,
             rejected_nonpositive_price_count=parsed.rejected_nonpositive_price_count,
+            xml_recover_errors=parsed.recover_errors,
             price_changes_logged=price_changes,
         )
     except Exception as exc:  # noqa: BLE001
@@ -629,7 +695,7 @@ def ingest_promo_full_file(
     file_path: Path,
     chain_id: str,
 ) -> IngestionOutcome:
-    """Ingest a PromoFull XML file for a tracked store using bulk COPY into a staging temp table."""
+    """Ingest a PromoFull XML file for a tracked store with snapshot-wipe safety guards."""
     file_name = file_path.name
     file_hash = sha256_file(file_path)
     if _already_ingested(conn, chain_id, file_name, file_hash):
@@ -669,6 +735,23 @@ def ingest_promo_full_file(
                     rejected_short_code_count=parsed.rejected_short_code_count,
                     rejected_invalid_check_digit_count=parsed.rejected_invalid_check_digit_count,
                     rejected_nonpositive_price_count=parsed.rejected_nonpositive_price_count,
+                    xml_recover_errors=parsed.recover_errors,
+                )
+
+            cur.execute("SELECT COUNT(*) FROM store_promo_flags WHERE store_id = %s;", (store_id,))
+            prev_count = int(cur.fetchone()[0])
+
+            # Snapshot-wipe safety checks: refuse to delete existing promos on malformed/empty files
+            if not parsed.has_promotions_root:
+                raise ValueError(f"PromoFull {file_name} is missing a <Promotions> root section")
+            if parsed.rows_loaded == 0 and prev_count > 0:
+                raise ValueError(
+                    f"Refusing to wipe {prev_count} existing promos with 0-item PromoFull {file_name}"
+                )
+            if parsed.recover_errors > 0 and prev_count >= 20 and parsed.rows_loaded < (prev_count * 0.5):
+                raise ValueError(
+                    f"Truncated/corrupt PromoFull {file_name} ({parsed.recover_errors} XML errors, "
+                    f"loaded={parsed.rows_loaded} vs prior={prev_count}); refusing snapshot replacement"
                 )
 
             cur.execute(
@@ -693,7 +776,6 @@ def ingest_promo_full_file(
                         (pf.barcode, pf.promo_id, pf.club_id, pf.description, pf.ends_at)
                     )
 
-            # Remove promos for this store that are no longer present in PromoFull or upsert active ones
             cur.execute(
                 """
                 DELETE FROM store_promo_flags spf
@@ -727,8 +809,9 @@ def ingest_promo_full_file(
                   (chain_id, file_name, file_type, file_published_at, file_hash, status,
                    rows_read, rows_loaded, rows_rejected, invalid_ean13_check_count,
                    rejected_weighted_count, rejected_short_code_count,
-                   rejected_invalid_check_digit_count, rejected_nonpositive_price_count)
-                VALUES (%s, %s, 'PromoFull', %s, %s, 'SUCCESS', %s, %s, %s, %s, %s, %s, %s, %s)
+                   rejected_invalid_check_digit_count, rejected_nonpositive_price_count,
+                   xml_recover_errors)
+                VALUES (%s, %s, 'PromoFull', %s, %s, 'SUCCESS', %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (chain_id, file_name, file_hash) DO UPDATE
                   SET status = 'SUCCESS',
                       rows_read = EXCLUDED.rows_read,
@@ -739,6 +822,8 @@ def ingest_promo_full_file(
                       rejected_short_code_count = EXCLUDED.rejected_short_code_count,
                       rejected_invalid_check_digit_count = EXCLUDED.rejected_invalid_check_digit_count,
                       rejected_nonpositive_price_count = EXCLUDED.rejected_nonpositive_price_count,
+                      xml_recover_errors = EXCLUDED.xml_recover_errors,
+                      error_summary = NULL,
                       processed_at = NOW();
                 """,
                 (
@@ -754,6 +839,7 @@ def ingest_promo_full_file(
                     parsed.rejected_short_code_count,
                     parsed.rejected_invalid_check_digit_count,
                     parsed.rejected_nonpositive_price_count,
+                    parsed.recover_errors,
                 ),
             )
         conn.commit()
@@ -770,6 +856,7 @@ def ingest_promo_full_file(
             rejected_short_code_count=parsed.rejected_short_code_count,
             rejected_invalid_check_digit_count=parsed.rejected_invalid_check_digit_count,
             rejected_nonpositive_price_count=parsed.rejected_nonpositive_price_count,
+            xml_recover_errors=parsed.recover_errors,
         )
     except Exception as exc:  # noqa: BLE001
         conn.rollback()
