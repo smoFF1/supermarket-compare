@@ -1,0 +1,33 @@
+# Secrets & environment (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+
+# Python virtual environments & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Node / frontend build artifacts
+node_modules/
+frontend/node_modules/
+frontend/dist/
+dist/
+
+# Downloaded supermarket data, scraper journals & DB volumes
+samples/
+raw/
+dumps/
+status_logs/
+pgdata/
+postgres_data/
+
+# Logs & OS metadata
+*.log
+*:Zone.Identifier
+*.Zone.Identifier
