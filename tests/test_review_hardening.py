@@ -402,3 +402,138 @@ def test_freshness_separates_pricefull_from_stores_and_privacy_headers_work(
     assert len(prods) == 1
     assert prods[0]["size_conflict"] is True
     assert prods[0]["store_prices"][0]["price_per_100"] is None
+
+
+def test_xml_parsers_disable_external_entities(tmp_path: Path) -> None:
+    from app.etl.parser import parse_price_full_xml, parse_stores_xml
+
+    secret_file = tmp_path / "secret.txt"
+    secret_file.write_text("TOP_SECRET_XXE_TOKEN", encoding="utf-8")
+
+    stores_xxe = tmp_path / "Stores7290058140886-000-20261130-010000.xml"
+    stores_xxe.write_text(
+        f'<!DOCTYPE Root [<!ENTITY xxe SYSTEM "file://{secret_file}">]>'
+        "<Root><ChainID>7290058140886</ChainID><SubChains><SubChain><SubChainID>1</SubChainID>"
+        "<Stores><Store><StoreID>50</StoreID><StoreName>סניף &xxe;</StoreName><City>6600</City></Store></Stores>"
+        "</SubChain></SubChains></Root>",
+        encoding="utf-8",
+    )
+    st_records = parse_stores_xml(stores_xxe)
+    assert len(st_records) == 1
+    assert "TOP_SECRET_XXE_TOKEN" not in st_records[0].name
+
+    pf_xxe = tmp_path / "PriceFull7290058140886-001-050-20261130-020000.xml"
+    pf_xxe.write_text(
+        f'<!DOCTYPE Root [<!ENTITY xxe SYSTEM "file://{secret_file}">]>'
+        "<Root><ChainID>7290058140886</ChainID><SubChainID>1</SubChainID><StoreID>50</StoreID>"
+        "<Items><Item><ItemCode>7290000042442</ItemCode><ItemName>חלב &xxe;</ItemName>"
+        "<bIsWeighted>0</bIsWeighted><ItemPrice>6.90</ItemPrice></Item></Items></Root>",
+        encoding="utf-8",
+    )
+    pf_parsed = parse_price_full_xml(pf_xxe)
+    assert pf_parsed.rows_loaded == 1
+    assert "TOP_SECRET_XXE_TOKEN" not in pf_parsed.items["7290000042442"].raw_name
+
+
+def test_download_packshot_bytes_enforces_content_type_size_cap_and_no_redirects() -> None:
+    import httpx
+
+    from app.etl.images import JPEG_MAGIC, MAX_IMAGE_BYTES, download_packshot_bytes
+
+    valid_jpeg = JPEG_MAGIC + (b"\x00" * 600)
+    oversized_jpeg = JPEG_MAGIC + (b"\x00" * (MAX_IMAGE_BYTES + 1024))
+
+    # 1. Redirect + wrong Content-Type + oversized stream all rejected -> (None, True)
+    calls: list[str] = []
+
+    def _rejecting_handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        if "medium.jpg" in str(request.url):
+            return httpx.Response(302, headers={"Location": "http://127.0.0.1:9999/secret"})
+        if "large.jpg" in str(request.url):
+            return httpx.Response(200, headers={"Content-Type": "text/html"}, content=valid_jpeg)
+        return httpx.Response(200, headers={"Content-Type": "image/jpeg"}, content=oversized_jpeg)
+
+    with httpx.Client(transport=httpx.MockTransport(_rejecting_handler), follow_redirects=False) as client:
+        data, mark_checked = download_packshot_bytes(client, "7290000042442")
+    assert data is None
+    assert mark_checked is True
+    assert not any("127.0.0.1" in u for u in calls)
+
+    # 2. Valid image/jpeg within size bounds succeeds
+    def _ok_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Type": "image/jpeg; charset=binary"}, content=valid_jpeg)
+
+    with httpx.Client(transport=httpx.MockTransport(_ok_handler), follow_redirects=False) as client:
+        data_ok, mark_ok = download_packshot_bytes(client, "7290000042442")
+    assert data_ok == valid_jpeg
+    assert mark_ok is True
+
+
+def test_search_like_escapes_percent_and_image_endpoints_require_existing_product(
+    isolated_test_db: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    from app.config import get_settings
+    from app.etl.images import JPEG_MAGIC, local_image_disk_path
+
+    dsn = isolated_test_db
+    pf = tmp_path / "PriceFull7290058140886-001-050-20261130-140000.xml"
+    pf.write_text(
+        "<Root><ChainID>7290058140886</ChainID><SubChainID>001</SubChainID><StoreID>050</StoreID>"
+        "<Items>"
+        "<Item><ItemCode>7290000042442</ItemCode><ItemName>חלב תנובה 3% קרטון</ItemName><bIsWeighted>0</bIsWeighted><ItemPrice>7.10</ItemPrice></Item>"
+        "<Item><ItemCode>7290000060217</ItemCode><ItemName>נקטר תפוזים 300 מל</ItemName><bIsWeighted>0</bIsWeighted><ItemPrice>8.90</ItemPrice></Item>"
+        "</Items></Root>",
+        encoding="utf-8",
+    )
+    with psycopg.connect(dsn) as conn:
+        cid = ensure_chain(conn, "RAMI_LEVY")
+        ingest_stores_file(
+            conn,
+            FIXTURES / "Stores7290058140886-000-20261127-050500.xml",
+            cid,
+            cbs_csv=DATA_DIR / "cbs_localities.csv",
+            coordinates_csv=DATA_DIR / "store_coordinates.csv",
+        )
+        assert ingest_price_full_file(conn, pf, cid).status == "SUCCESS"
+
+    fake_raw = tmp_path / "raw_imgs"
+    monkeypatch.setattr(get_settings(), "raw_dir", fake_raw)
+    monkeypatch.setattr(get_settings(), "database_url", _test_sqlalchemy_url())
+
+    fake_jpeg = JPEG_MAGIC + (b"\x00" * 600)
+    fetched_bcs: list[str] = []
+
+    def _fake_download(_client, bc: str) -> tuple[bytes | None, bool]:  # noqa: ANN001
+        fetched_bcs.append(bc)
+        return fake_jpeg, True
+
+    monkeypatch.setattr("app.etl.images.download_packshot_bytes", _fake_download)
+
+    client = TestClient(app)
+
+    # 1. Searching literal "3%" MUST match "חלב תנובה 3%" and MUST NOT wildcard-match "300 מל"
+    r_pct = client.get(
+        "/api/v1/products/search",
+        params={"q": "3%", "radius_km": 5},
+        headers={"X-User-Lat": "32.0158", "X-User-Lng": "34.7874"},
+    )
+    assert r_pct.status_code == 200
+    matched_bcs = [p["barcode"] for p in r_pct.json()["products"]]
+    assert matched_bcs == ["7290000042442"]
+
+    # 2. Unknown barcode on GET /products/{barcode}/image returns 404 with ZERO external calls or disk writes
+    r_unknown = client.get("/api/v1/products/7290000099999/image")
+    assert r_unknown.status_code == 404
+    assert fetched_bcs == []
+    assert not local_image_disk_path(fake_raw, "7290000099999").exists()
+
+    # 3. POST /products/images/resolve ignores unknown/invalid barcodes and warms valid product via BackgroundTasks
+    r_res = client.post(
+        "/api/v1/products/images/resolve",
+        json={"barcodes": ["7290000042442", "7290000099999", "bad-code"]},
+    )
+    assert r_res.status_code == 200
+    assert set(r_res.json()["images"].keys()) == {"7290000042442"}
+    assert fetched_bcs == ["7290000042442"]
+    assert local_image_disk_path(fake_raw, "7290000042442").is_file()

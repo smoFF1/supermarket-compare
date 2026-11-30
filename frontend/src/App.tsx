@@ -147,6 +147,7 @@ export default function App() {
   const [loading, setLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [initError, setInitError] = useState<string | null>(null);
+  const [storesError, setStoresError] = useState<string | null>(null);
   const [geoError, setGeoError] = useState<string | null>(null);
 
   // Circled (!) promo indicator state: hover shows while over (!), click pins open until toggled/closed
@@ -155,6 +156,7 @@ export default function App() {
   const [zoomImage, setZoomImage] = useState<{ src: string; title: string; barcode: string } | null>(null);
   const searchSeqRef = useRef<number>(0);
   const searchAbortRef = useRef<AbortController | null>(null);
+  const storesAbortRef = useRef<AbortController | null>(null);
   const initialCityLoadedRef = useRef<boolean>(false);
 
   useEffect(() => {
@@ -202,27 +204,36 @@ export default function App() {
     void loadInitData();
   }, [loadInitData]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    const params = new URLSearchParams({ radius_km: String(radiusKm) });
-    fetch(`/api/v1/stores/nearby?${params.toString()}`, {
-      headers: {
-        "X-User-Lat": String(coords.lat),
-        "X-User-Lng": String(coords.lng),
-      },
-      signal: controller.signal,
-    })
-      .then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        return r.json();
-      })
-      .then((data: NearbyStore[]) => setNearbyStores(data))
-      .catch((err) => {
+  const loadNearbyStores = useCallback(
+    async (targetCoords: { lat: number; lng: number }, targetRadiusKm: number) => {
+      storesAbortRef.current?.abort();
+      const controller = new AbortController();
+      storesAbortRef.current = controller;
+      setStoresError(null);
+      try {
+        const params = new URLSearchParams({ radius_km: String(targetRadiusKm) });
+        const res = await fetch(`/api/v1/stores/nearby?${params.toString()}`, {
+          headers: {
+            "X-User-Lat": String(targetCoords.lat),
+            "X-User-Lng": String(targetCoords.lng),
+          },
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data: NearbyStore[] = await res.json();
+        setNearbyStores(data);
+      } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") return;
-        setNearbyStores([]);
-      });
-    return () => controller.abort();
-  }, [coords, radiusKm]);
+        setStoresError("לא ניתן לטעון את רשימת הסניפים הקרובים מהשרת כרגע.");
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    void loadNearbyStores(coords, radiusKm);
+    return () => storesAbortRef.current?.abort();
+  }, [coords, radiusKm, loadNearbyStores]);
 
   const runSearch = async (searchQuery: string) => {
     const trimmed = searchQuery.trim();
@@ -422,7 +433,21 @@ export default function App() {
           </div>
         )}
 
-        {nearbyStores.length === 0 ? (
+        {storesError ? (
+          <div
+            role="alert"
+            className="mt-3 rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-red-900 flex items-center justify-between gap-2"
+          >
+            <span>{storesError}</span>
+            <button
+              type="button"
+              onClick={() => void loadNearbyStores(coords, radiusKm)}
+              className="shrink-0 rounded-lg bg-red-800 hover:bg-red-900 text-white px-3 py-1.5 font-medium transition"
+            >
+              נסה שוב
+            </button>
+          </div>
+        ) : nearbyStores.length === 0 ? (
           <div className="mt-3 rounded-xl bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900 flex items-center justify-between gap-2">
             <span>
               לא נמצאו סניפים במעקב בטווח של {radiusKm} ק"מ מ{selectedCity}. בגרסה v1 הנתונים מכסים את חולון והערים הסמוכות.

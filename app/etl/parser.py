@@ -309,7 +309,12 @@ def parse_stores_xml(
     """Parse Stores XML accepting <Root> or <Chain> and case-insensitive tag names."""
     cbs = cbs_map or {}
     with open_xml_utf8_stream(file_path) as stream:
-        parser = etree.XMLParser(recover=True, huge_tree=True)
+        parser = etree.XMLParser(
+            recover=True,
+            huge_tree=True,
+            resolve_entities=False,
+            no_network=True,
+        )
         tree = etree.parse(stream, parser)
         root = tree.getroot()
 
@@ -419,6 +424,8 @@ def parse_price_full_xml(
             events=("end",),
             recover=True,
             huge_tree=True,
+            resolve_entities=False,
+            no_network=True,
         )
         for _, elem in ctx:
             if not isinstance(elem.tag, str):
@@ -552,6 +559,8 @@ def parse_promo_full_xml(
             events=("end",),
             recover=True,
             huge_tree=True,
+            resolve_entities=False,
+            no_network=True,
         )
         for _, elem in ctx:
             if not isinstance(elem.tag, str):

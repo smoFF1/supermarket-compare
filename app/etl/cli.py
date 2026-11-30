@@ -61,7 +61,10 @@ def inspect_item_status(samples_dir: Path) -> dict[str, dict[str, dict[str, int]
             for p in files:
                 raw = p.read_bytes()
                 txt = re.sub(r"^\s*<\?xml[^>]*\?>", "", raw.decode("utf-8-sig", errors="replace"))
-                root = etree.fromstring(txt.encode("utf-8"), etree.XMLParser(recover=True, huge_tree=True))
+                root = etree.fromstring(
+                    txt.encode("utf-8"),
+                    etree.XMLParser(recover=True, huge_tree=True, resolve_entities=False, no_network=True),
+                )
                 for it in root.findall(".//Item"):
                     val = (it.findtext("ItemStatus") or "").strip()
                     counts[val if val else "(empty)"] += 1

@@ -2,22 +2,26 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
-import time
+import logging
+import threading
 from decimal import Decimal
+from pathlib import Path
 
-import httpx
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query
 from fastapi.responses import FileResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.db import get_db
+from app.db import get_db, get_psycopg_conn
 from app.etl.images import (
-    PACKSHOT_USER_AGENT,
+    MAX_IMAGE_BYTES,
+    MIN_IMAGE_BYTES,
+    cache_product_images_to_disk,
     detect_image_media_type,
     ensure_local_image_file,
-    fetch_off_image_url,
+    get_barcode_fetch_lock,
+    is_valid_barcode_key,
     local_image_disk_path,
     local_image_rel_url,
 )
@@ -38,6 +42,32 @@ from app.schemas import (
 )
 
 router = APIRouter(prefix="/api/v1", tags=["v1"])
+logger = logging.getLogger(__name__)
+
+_INFLIGHT_RESOLVE_LOCK = threading.Lock()
+_INFLIGHT_RESOLVE_BARCODES: set[str] = set()
+
+
+def _escape_sql_like(value: str) -> str:
+    r"""Escape `\`, `%`, and `_` so literal percentages like `חלב 3%` never act as SQL wildcards."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _warm_unchecked_images_bg(raw_dir: Path, barcodes: list[str]) -> None:
+    try:
+        with get_psycopg_conn() as conn:
+            cache_product_images_to_disk(
+                conn,
+                raw_dir,
+                barcodes,
+                max_workers=2,
+                per_request_delay=0.05,
+            )
+    except Exception:  # noqa: BLE001
+        logger.warning("Background image warm-up failed for %d barcodes", len(barcodes), exc_info=True)
+    finally:
+        with _INFLIGHT_RESOLVE_LOCK:
+            _INFLIGHT_RESOLVE_BARCODES.difference_update(barcodes)
 
 
 def _freshness_threshold_hours(now_utc: dt.datetime) -> float:
@@ -351,23 +381,25 @@ def search_products(
     if not norm_q:
         return ProductSearchResponse(query=q, normalized_query="", matching_categories=[], products=[])
 
+    escaped_q = _escape_sql_like(norm_q)
+
     cat_rows = db.execute(
         text(
-            """
+            r"""
             SELECT slug, parent_slug, name_he, default_unit
               FROM categories
-             WHERE name_he ILIKE :like_q OR similarity(name_he, :norm_q) >= 0.3
+             WHERE name_he ILIKE :like_q ESCAPE '\' OR similarity(name_he, :norm_q) >= 0.3
              ORDER BY similarity(name_he, :norm_q) DESC
              LIMIT 5;
             """
         ),
-        {"norm_q": norm_q, "like_q": f"%{norm_q}%"},
+        {"norm_q": norm_q, "like_q": f"%{escaped_q}%"},
     ).mappings()
     matching_cats = [CategoryOut(**dict(r)) for r in cat_rows]
 
     prod_rows = db.execute(
         text(
-            """
+            r"""
             SELECT p.barcode,
                    p.display_name,
                    p.manufacturer,
@@ -384,16 +416,16 @@ def search_products(
                      CASE
                        WHEN p.barcode = :raw_q THEN 3.0
                        WHEN p.search_text = :norm_q THEN 2.0
-                       WHEN p.search_text LIKE :prefix_q THEN 0.75
-                       WHEN p.search_text LIKE :word_q THEN 0.55
-                       WHEN p.search_text LIKE :like_q THEN 0.35
+                       WHEN p.search_text LIKE :prefix_q ESCAPE '\' THEN 0.75
+                       WHEN p.search_text LIKE :word_q ESCAPE '\' THEN 0.55
+                       WHEN p.search_text LIKE :like_q ESCAPE '\' THEN 0.35
                        ELSE 0.0
                      END
                      + similarity(p.search_text, :norm_q)
                    ) AS rank_score
               FROM products p
              WHERE (
-               p.search_text LIKE :like_q
+               p.search_text LIKE :like_q ESCAPE '\'
                OR p.search_text % :norm_q
                OR p.barcode = :raw_q
              )
@@ -423,9 +455,9 @@ def search_products(
         {
             "norm_q": norm_q,
             "raw_q": q.strip(),
-            "like_q": f"%{norm_q}%",
-            "prefix_q": f"{norm_q}%",
-            "word_q": f"% {norm_q}%",
+            "like_q": f"%{escaped_q}%",
+            "prefix_q": f"{escaped_q}%",
+            "word_q": f"% {escaped_q}%",
             "has_geo": has_geo,
             "lat": eff_lat if has_geo else 0.0,
             "lng": eff_lng if has_geo else 0.0,
@@ -472,9 +504,14 @@ def search_products(
 @router.post("/products/images/resolve", response_model=ResolveImagesResponse)
 def resolve_product_images_endpoint(
     body: ResolveImagesRequest,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ) -> ResolveImagesResponse:
-    clean_bcs = list(dict.fromkeys(b.strip() for b in body.barcodes if b and b.strip()))[:40]
+    clean_bcs = [
+        b
+        for b in dict.fromkeys(b.strip() for b in body.barcodes if b and b.strip())
+        if is_valid_barcode_key(b)
+    ][:40]
     if not clean_bcs:
         return ResolveImagesResponse(images={})
 
@@ -489,53 +526,47 @@ def resolve_product_images_endpoint(
         {"bcs": clean_bcs},
     ).mappings().all()
 
+    raw_dir = get_settings().raw_dir
     images_out: dict[str, str | None] = {}
     unchecked: list[str] = []
     for r in rows:
         bc = str(r["barcode"])
-        images_out[bc] = r["image_url"]
-        if r["image_checked_at"] is None:
-            unchecked.append(bc)
+        disk_path = local_image_disk_path(raw_dir, bc)
+        if disk_path.is_file() and MIN_IMAGE_BYTES <= disk_path.stat().st_size <= MAX_IMAGE_BYTES:
+            images_out[bc] = local_image_rel_url(bc)
+        else:
+            images_out[bc] = r["image_url"]
+            if r["image_checked_at"] is None:
+                unchecked.append(bc)
 
     if unchecked:
-        now_utc = dt.datetime.now(dt.timezone.utc)
-        raw_dir = get_settings().raw_dir
-        with httpx.Client(headers={"User-Agent": PACKSHOT_USER_AGENT}, timeout=8.0, follow_redirects=True) as client:
-            for idx, bc in enumerate(unchecked):
-                if idx > 0:
-                    time.sleep(0.04)
-                img_url, mark_checked = fetch_off_image_url(client, bc)
-                if img_url and img_url.startswith("/api/v1/products/"):
-                    ensure_local_image_file(raw_dir, bc, client=client)
-                images_out[bc] = img_url
-                if mark_checked:
-                    db.execute(
-                        text(
-                            """
-                            UPDATE products
-                               SET image_url = :img_url,
-                                   image_checked_at = :checked_at
-                             WHERE barcode = :bc;
-                            """
-                        ),
-                        {"img_url": img_url, "checked_at": now_utc, "bc": bc},
-                    )
-        db.commit()
+        with _INFLIGHT_RESOLVE_LOCK:
+            to_schedule = [bc for bc in unchecked if bc not in _INFLIGHT_RESOLVE_BARCODES]
+            _INFLIGHT_RESOLVE_BARCODES.update(to_schedule)
+        if to_schedule:
+            background_tasks.add_task(_warm_unchecked_images_bg, raw_dir, to_schedule)
 
     return ResolveImagesResponse(images=images_out)
 
 
 @router.get("/products/{barcode}/image")
 def get_product_image(barcode: str, db: Session = Depends(get_db)) -> FileResponse:
-    """Serve product packshot from local disk cache, or fetch-once on miss and persist forever."""
+    """Serve product packshot from local disk cache, or fetch-once on miss for valid catalog products."""
     bc = barcode.strip()
-    if not bc or not bc.isdigit():
+    if not is_valid_barcode_key(bc):
         raise HTTPException(status_code=404, detail="תמונה לא נמצאה")
+
+    row = db.execute(
+        text("SELECT image_url, image_checked_at FROM products WHERE barcode = :bc;"),
+        {"bc": bc},
+    ).mappings().first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="המוצר לא נמצא")
 
     raw_dir = get_settings().raw_dir
     disk_path = local_image_disk_path(raw_dir, bc)
 
-    if disk_path.is_file() and disk_path.stat().st_size >= 400:
+    if disk_path.is_file() and MIN_IMAGE_BYTES <= disk_path.stat().st_size <= MAX_IMAGE_BYTES:
         with disk_path.open("rb") as fh:
             head = fh.read(12)
         return FileResponse(
@@ -544,22 +575,27 @@ def get_product_image(barcode: str, db: Session = Depends(get_db)) -> FileRespon
             headers={"Cache-Control": "public, max-age=604800, immutable"},
         )
 
-    row = db.execute(
-        text("SELECT image_url, image_checked_at FROM products WHERE barcode = :bc;"),
-        {"bc": bc},
-    ).mappings().first()
-    if row is not None and row["image_checked_at"] is not None and not row["image_url"]:
+    if row["image_checked_at"] is not None and not row["image_url"]:
         raise HTTPException(status_code=404, detail="אין תמונה למוצר")
 
-    saved_path, mark_checked = ensure_local_image_file(raw_dir, bc)
+    with get_barcode_fetch_lock(bc):
+        if disk_path.is_file() and MIN_IMAGE_BYTES <= disk_path.stat().st_size <= MAX_IMAGE_BYTES:
+            with disk_path.open("rb") as fh:
+                head = fh.read(12)
+            return FileResponse(
+                disk_path,
+                media_type=detect_image_media_type(head),
+                headers={"Cache-Control": "public, max-age=604800, immutable"},
+            )
+        saved_path, mark_checked = ensure_local_image_file(raw_dir, bc)
+
     now_utc = dt.datetime.now(dt.timezone.utc)
     if saved_path is not None:
-        if row is not None:
-            db.execute(
-                text("UPDATE products SET image_url = :u, image_checked_at = :ts WHERE barcode = :bc;"),
-                {"u": local_image_rel_url(bc), "ts": now_utc, "bc": bc},
-            )
-            db.commit()
+        db.execute(
+            text("UPDATE products SET image_url = :u, image_checked_at = :ts WHERE barcode = :bc;"),
+            {"u": local_image_rel_url(bc), "ts": now_utc, "bc": bc},
+        )
+        db.commit()
         with saved_path.open("rb") as fh:
             head = fh.read(12)
         return FileResponse(
@@ -568,7 +604,7 @@ def get_product_image(barcode: str, db: Session = Depends(get_db)) -> FileRespon
             headers={"Cache-Control": "public, max-age=604800, immutable"},
         )
 
-    if mark_checked and row is not None:
+    if mark_checked:
         db.execute(
             text("UPDATE products SET image_url = NULL, image_checked_at = :ts WHERE barcode = :bc;"),
             {"ts": now_utc, "bc": bc},

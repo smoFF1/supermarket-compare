@@ -35,6 +35,30 @@ JPEG_MAGIC = b"\xff\xd8"
 PNG_MAGIC = b"\x89PNG"
 WEBP_MAGIC = b"RIFF"
 
+MIN_IMAGE_BYTES = 400
+MAX_IMAGE_BYTES = 2 * 1024 * 1024  # 2 MB upper bound per packshot
+
+_BARCODE_LOCKS_GUARD = threading.Lock()
+_BARCODE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def is_valid_barcode_key(barcode: str) -> bool:
+    """Only canonical 8-digit (EAN-8) or 13-digit (EAN-13) numeric barcodes are valid."""
+    bc = barcode.strip()
+    return bc.isdigit() and len(bc) in (8, 13)
+
+
+def get_barcode_fetch_lock(barcode: str) -> threading.Lock:
+    bc = barcode.strip()
+    with _BARCODE_LOCKS_GUARD:
+        lock = _BARCODE_LOCKS.get(bc)
+        if lock is None:
+            if len(_BARCODE_LOCKS) > 2048:
+                _BARCODE_LOCKS.clear()
+            lock = threading.Lock()
+            _BARCODE_LOCKS[bc] = lock
+        return lock
+
 
 def local_image_rel_url(barcode: str) -> str:
     return f"/api/v1/products/{barcode.strip()}/image"
@@ -55,42 +79,63 @@ def detect_image_media_type(head_bytes: bytes) -> str:
 
 
 def _is_valid_image_payload(content: bytes, content_type: str) -> bool:
-    if len(content) < 400:
+    if not (MIN_IMAGE_BYTES <= len(content) <= MAX_IMAGE_BYTES):
         return False
-    ct = content_type.lower()
-    if "text/html" in ct or "application/xml" in ct or "application/json" in ct:
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if not ct.startswith("image/"):
         return False
-    if content.startswith((JPEG_MAGIC, PNG_MAGIC, WEBP_MAGIC)):
+    if content.startswith((JPEG_MAGIC, PNG_MAGIC)):
         return True
-    return ct.startswith("image/")
+    if content.startswith(WEBP_MAGIC) and content[8:12] == b"WEBP":
+        return True
+    return False
 
 
 def download_packshot_bytes(client: httpx.Client, barcode: str) -> tuple[bytes | None, bool]:
-    """Download studio packshot image bytes for `barcode`.
+    """Download studio packshot image bytes for `barcode` with strict type & size limits.
 
     Returns `(image_bytes_or_none, mark_as_checked)`.
-    - `mark_as_checked = True` when an image was downloaded OR all sources definitively returned 403/404.
+    - `mark_as_checked = True` when an image was downloaded OR all sources definitively returned 4xx/invalid.
     - `mark_as_checked = False` if a transient network/rate-limit error prevented checking.
     """
     bc = barcode.strip()
-    if not bc or not bc.isdigit():
+    if not is_valid_barcode_key(bc):
         return None, True
 
     saw_transient_error = False
     for tmpl in PACKSHOT_URL_TEMPLATES:
         url = tmpl.format(barcode=bc)
         try:
-            resp = client.get(url)
+            with client.stream("GET", url) as resp:
+                if resp.status_code == 200:
+                    ctype = resp.headers.get("content-type") or ""
+                    media_type = ctype.split(";", 1)[0].strip().lower()
+                    if not media_type.startswith("image/"):
+                        continue
+
+                    cl_header = resp.headers.get("content-length")
+                    if cl_header and cl_header.isdigit():
+                        cl_val = int(cl_header)
+                        if cl_val < MIN_IMAGE_BYTES or cl_val > MAX_IMAGE_BYTES:
+                            continue
+
+                    buf = bytearray()
+                    too_large = False
+                    for chunk in resp.iter_bytes(chunk_size=32768):
+                        buf.extend(chunk)
+                        if len(buf) > MAX_IMAGE_BYTES:
+                            too_large = True
+                            break
+
+                    if not too_large:
+                        data = bytes(buf)
+                        if _is_valid_image_payload(data, ctype):
+                            return data, True
+                elif resp.status_code == 429 or resp.status_code >= 500:
+                    saw_transient_error = True
         except httpx.HTTPError:
             saw_transient_error = True
             continue
-
-        if resp.status_code == 200:
-            ctype = resp.headers.get("content-type") or ""
-            if _is_valid_image_payload(resp.content, ctype):
-                return resp.content, True
-        elif resp.status_code == 429 or resp.status_code >= 500:
-            saw_transient_error = True
 
     return None, (not saw_transient_error)
 
@@ -112,8 +157,11 @@ def ensure_local_image_file(
     Returns `(path_if_available, mark_as_checked)`.
     """
     bc = barcode.strip()
+    if not is_valid_barcode_key(bc):
+        return None, True
+
     dest = local_image_disk_path(raw_dir, bc)
-    if dest.is_file() and dest.stat().st_size >= 400:
+    if dest.is_file() and MIN_IMAGE_BYTES <= dest.stat().st_size <= MAX_IMAGE_BYTES:
         return dest, True
 
     cm = (
@@ -121,8 +169,8 @@ def ensure_local_image_file(
         if client is not None
         else httpx.Client(
             headers={"User-Agent": PACKSHOT_USER_AGENT},
-            timeout=8.0,
-            follow_redirects=True,
+            timeout=5.0,
+            follow_redirects=False,
         )
     )
     with cm as http_client:
@@ -210,7 +258,7 @@ def cache_product_images_to_disk(
     with httpx.Client(
         headers={"User-Agent": PACKSHOT_USER_AGENT},
         timeout=8.0,
-        follow_redirects=True,
+        follow_redirects=False,
         limits=httpx.Limits(max_connections=max_workers + 2, max_keepalive_connections=max_workers),
     ) as client:
 
