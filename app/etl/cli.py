@@ -18,6 +18,7 @@ from app.etl.downloader import (
     PROMO_FULL_NAME_RE,
     IlSupermarketDownloader,
 )
+from app.etl.images import resolve_product_images
 from app.etl.loader import (
     ensure_active_v1_chains,
     ensure_chain,
@@ -288,10 +289,45 @@ def main(argv: list[str] | None = None) -> int:
     p_daily.add_argument("--skip-download", action="store_true")
     p_daily.add_argument("--with-stores", action="store_true", help="Also refresh Stores XML before daily run")
 
+    p_img = sub.add_parser(
+        "sync-images",
+        help="Resolve Open Food Facts thumbnails for unchecked popular products",
+    )
+    p_img.add_argument("--limit", type=int, default=120)
+
     p_is = sub.add_parser("inspect-item-status", help="Inspect <ItemStatus> value counts across samples/")
     p_is.add_argument("--samples-dir", default="samples")
 
     args = ap.parse_args(argv)
+    if args.cmd == "sync-images":
+        with get_psycopg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT p.barcode
+                      FROM products p
+                     WHERE p.image_checked_at IS NULL
+                     ORDER BY (
+                       SELECT COUNT(DISTINCT s.chain_id)
+                         FROM store_prices sp
+                         JOIN stores s ON s.id = sp.store_id
+                        WHERE sp.barcode = p.barcode AND s.is_tracked = TRUE
+                     ) DESC, p.barcode ASC
+                     LIMIT %s;
+                    """,
+                    (args.limit,),
+                )
+                target_bcs = [str(r[0]) for r in cur.fetchall()]
+            resolved = resolve_product_images(conn, target_bcs)
+            found_cnt = sum(1 for v in resolved.values() if v)
+            print(
+                json.dumps(
+                    {"checked": len(target_bcs), "found_images": found_cnt},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        return 0
     if args.cmd == "run-chain":
         outcomes = run_chain_pipeline(args.chain, skip_download=args.skip_download)
         print(json.dumps(outcomes, ensure_ascii=False, indent=2, default=str))

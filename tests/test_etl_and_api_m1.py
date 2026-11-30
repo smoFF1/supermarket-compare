@@ -71,6 +71,7 @@ def isolated_test_db() -> Generator[str, None, None]:
         for mod_name, rel_file in (
             ("m0001", "0001_initial_schema.py"),
             ("m0002", "0002_m2_stores_and_rejections.py"),
+            ("m0003", "0003_product_images.py"),
         ):
             spec = importlib.util.spec_from_file_location(
                 mod_name, PROJECT_ROOT / "alembic" / "versions" / rel_file

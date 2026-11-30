@@ -4,12 +4,16 @@ import csv
 import datetime as dt
 from decimal import Decimal
 
+import time
+
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.db import get_db
+from app.etl.images import OFF_USER_AGENT, fetch_off_image_url
 from app.etl.normalize import ISRAEL_TZ, normalize_search_text
 from app.schemas import (
     CategoryOut,
@@ -19,7 +23,10 @@ from app.schemas import (
     ProductPricesResponse,
     ProductSearchItemOut,
     ProductSearchResponse,
+    ResolveImagesRequest,
+    ResolveImagesResponse,
     StorePriceOfferOut,
+    StorePromoItemOut,
     SystemFreshnessResponse,
 )
 
@@ -174,27 +181,7 @@ def _fetch_prices_for_barcodes(
                v.price,
                ROUND(v.price_per_100::numeric, 2) AS price_per_100,
                ROUND(v.price_per_unit::numeric, 2) AS price_per_unit,
-               v.last_seen_at,
-               EXISTS (
-                 SELECT 1 FROM store_promo_flags pf
-                  WHERE pf.store_id = s.id AND pf.barcode = v.barcode
-                    AND pf.club_id = '0'
-                    AND (pf.ends_at IS NULL OR pf.ends_at > NOW())
-               ) AS has_promo,
-               EXISTS (
-                 SELECT 1 FROM store_promo_flags pf
-                  WHERE pf.store_id = s.id AND pf.barcode = v.barcode
-                    AND pf.club_id <> '0'
-                    AND (pf.ends_at IS NULL OR pf.ends_at > NOW())
-               ) AS has_club_promo,
-               (
-                 SELECT pf.description FROM store_promo_flags pf
-                  WHERE pf.store_id = s.id AND pf.barcode = v.barcode
-                    AND pf.club_id = '0'
-                    AND (pf.ends_at IS NULL OR pf.ends_at > NOW())
-                  ORDER BY pf.last_seen_at DESC
-                  LIMIT 1
-               ) AS promo_description
+               v.last_seen_at
           FROM v_current_prices v
           JOIN stores s ON s.id = v.store_id
           JOIN chains c ON c.chain_id = s.chain_id
@@ -223,11 +210,56 @@ def _fetch_prices_for_barcodes(
             "lng": lng if has_geo else 0.0,
             "radius_m": radius_m,
         },
-    ).mappings()
+    ).mappings().all()
+
+    store_ids = sorted({int(r["store_id"]) for r in rows})
+    promos_by_pair: dict[tuple[int, str], list[StorePromoItemOut]] = {}
+    if store_ids:
+        promo_rows = db.execute(
+            text(
+                """
+                SELECT pf.store_id,
+                       pf.barcode,
+                       pf.promo_id,
+                       pf.club_id,
+                       pf.description,
+                       pf.ends_at
+                  FROM store_promo_flags pf
+                 WHERE pf.store_id = ANY(:store_ids)
+                   AND pf.barcode = ANY(:barcodes)
+                   AND (pf.ends_at IS NULL OR pf.ends_at > NOW())
+                 ORDER BY CASE WHEN pf.club_id = '0' THEN 0 ELSE 1 END,
+                          pf.last_seen_at DESC,
+                          pf.promo_id ASC;
+                """
+            ),
+            {"store_ids": store_ids, "barcodes": barcodes},
+        ).mappings()
+        seen_desc: set[tuple[int, str, bool, str]] = set()
+        for pr in promo_rows:
+            sid = int(pr["store_id"])
+            bc = str(pr["barcode"])
+            is_club = str(pr["club_id"]) != "0"
+            desc = (pr["description"] or ("מבצע מועדון" if is_club else "מבצע בסניף")).strip()
+            dedup_key = (sid, bc, is_club, desc)
+            if dedup_key in seen_desc:
+                continue
+            seen_desc.add(dedup_key)
+            promos_by_pair.setdefault((sid, bc), []).append(
+                StorePromoItemOut(
+                    promo_id=str(pr["promo_id"]),
+                    description=desc,
+                    is_club_only=is_club,
+                    ends_at=pr["ends_at"],
+                )
+            )
 
     by_bc: dict[str, list[StorePriceOfferOut]] = {}
     for r in rows:
         seen = r["last_seen_at"]
+        promos = promos_by_pair.get((int(r["store_id"]), str(r["barcode"])), [])
+        general_promos = [p for p in promos if not p.is_club_only]
+        club_promos = [p for p in promos if p.is_club_only]
         offer = StorePriceOfferOut(
             store_id=r["store_id"],
             chain_id=r["chain_id"],
@@ -243,9 +275,10 @@ def _fetch_prices_for_barcodes(
             price_per_100=Decimal(str(r["price_per_100"])) if r["price_per_100"] is not None else None,
             price_per_unit=Decimal(str(r["price_per_unit"])) if r["price_per_unit"] is not None else None,
             last_seen_at=seen,
-            has_promo=bool(r["has_promo"]),
-            has_club_promo=bool(r["has_club_promo"]),
-            promo_description=r["promo_description"],
+            has_promo=bool(general_promos),
+            has_club_promo=bool(club_promos),
+            promo_description=general_promos[0].description if general_promos else (club_promos[0].description if club_promos else None),
+            promotions=promos,
             stale=_is_chain_stale(seen, now_utc),
         )
         by_bc.setdefault(r["barcode"], []).append(offer)
@@ -286,6 +319,8 @@ def search_products(
                    p.display_name,
                    p.manufacturer,
                    p.brand,
+                   p.image_url,
+                   (p.image_checked_at IS NOT NULL) AS image_checked,
                    p.category_slug,
                    p.normalized_amount,
                    p.normalized_unit,
@@ -342,6 +377,8 @@ def search_products(
                 display_name=r["display_name"],
                 manufacturer=r["manufacturer"],
                 brand=r["brand"],
+                image_url=r["image_url"],
+                image_checked=bool(r["image_checked"]),
                 category_slug=r["category_slug"],
                 normalized_amount=r["normalized_amount"],
                 normalized_unit=r["normalized_unit"],
@@ -362,6 +399,59 @@ def search_products(
     )
 
 
+@router.post("/products/images/resolve", response_model=ResolveImagesResponse)
+def resolve_product_images_endpoint(
+    body: ResolveImagesRequest,
+    db: Session = Depends(get_db),
+) -> ResolveImagesResponse:
+    clean_bcs = list(dict.fromkeys(b.strip() for b in body.barcodes if b and b.strip()))[:40]
+    if not clean_bcs:
+        return ResolveImagesResponse(images={})
+
+    rows = db.execute(
+        text(
+            """
+            SELECT barcode, image_url, image_checked_at
+              FROM products
+             WHERE barcode = ANY(:bcs);
+            """
+        ),
+        {"bcs": clean_bcs},
+    ).mappings().all()
+
+    images_out: dict[str, str | None] = {}
+    unchecked: list[str] = []
+    for r in rows:
+        bc = str(r["barcode"])
+        images_out[bc] = r["image_url"]
+        if r["image_checked_at"] is None:
+            unchecked.append(bc)
+
+    if unchecked:
+        now_utc = dt.datetime.now(dt.timezone.utc)
+        with httpx.Client(headers={"User-Agent": OFF_USER_AGENT}, timeout=10.0, follow_redirects=True) as client:
+            for idx, bc in enumerate(unchecked):
+                if idx > 0:
+                    time.sleep(0.12)
+                img_url, mark_checked = fetch_off_image_url(client, bc)
+                images_out[bc] = img_url
+                if mark_checked:
+                    db.execute(
+                        text(
+                            """
+                            UPDATE products
+                               SET image_url = :img_url,
+                                   image_checked_at = :checked_at
+                             WHERE barcode = :bc;
+                            """
+                        ),
+                        {"img_url": img_url, "checked_at": now_utc, "bc": bc},
+                    )
+        db.commit()
+
+    return ResolveImagesResponse(images=images_out)
+
+
 @router.get("/products/{barcode}/prices", response_model=ProductPricesResponse)
 def get_product_prices(
     barcode: str,
@@ -373,7 +463,8 @@ def get_product_prices(
     prod = db.execute(
         text(
             """
-            SELECT barcode, display_name, manufacturer, normalized_amount, normalized_unit, pack_count
+            SELECT barcode, display_name, manufacturer, image_url, category_slug,
+                   normalized_amount, normalized_unit, pack_count
               FROM products
              WHERE barcode = :bc;
             """
@@ -390,6 +481,8 @@ def get_product_prices(
         barcode=prod["barcode"],
         display_name=prod["display_name"],
         manufacturer=prod["manufacturer"],
+        image_url=prod["image_url"],
+        category_slug=prod["category_slug"],
         normalized_amount=prod["normalized_amount"],
         normalized_unit=prod["normalized_unit"],
         pack_count=prod["pack_count"],

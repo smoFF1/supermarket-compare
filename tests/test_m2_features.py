@@ -194,11 +194,15 @@ def test_m2_promofull_badges_subchain_fallback_and_stale_api(
     assert offers["7290803800003"]["has_promo"] is True
     assert offers["7290803800003"]["has_club_promo"] is False
     assert offers["7290803800003"]["price"] == "6.80"
+    assert len(offers["7290803800003"]["promotions"]) == 1
+    assert offers["7290803800003"]["promotions"][0]["is_club_only"] is False
 
     assert offers["7290027600007"]["has_promo"] is False
     assert offers["7290027600007"]["has_club_promo"] is True
     assert offers["7290027600007"]["sub_chain_name"] == "יוניברס"
     assert offers["7290027600007"]["price"] == "6.90"  # Club promo never folded into price
+    assert len(offers["7290027600007"]["promotions"]) == 1
+    assert offers["7290027600007"]["promotions"][0]["is_club_only"] is True
 
     r_fresh = client.get("/api/v1/system/freshness")
     assert r_fresh.status_code == 200
@@ -206,3 +210,58 @@ def test_m2_promofull_badges_subchain_fallback_and_stale_api(
     assert f_by_cid["7290058140886"]["is_stale"] is True
     assert f_by_cid["7290803800003"]["is_stale"] is False
     assert f_by_cid["7290027600007"]["is_stale"] is False
+
+
+def test_product_image_resolve_and_db_caching(
+    isolated_test_db: str, tmp_path: Path, monkeypatch  # noqa: F811, ANN001
+) -> None:
+    dsn = isolated_test_db
+    pf = tmp_path / "PriceFull7290058140886-001-050-20261130-120000.xml"
+    pf.write_text(
+        "<Root><ChainID>7290058140886</ChainID><SubChainID>001</SubChainID><StoreID>050</StoreID>"
+        "<Items>"
+        "<Item><ItemCode>7290000042442</ItemCode><ItemName>חלב תנובה 3%</ItemName><bIsWeighted>0</bIsWeighted><ItemPrice>7.10</ItemPrice></Item>"
+        "<Item><ItemCode>7290000060217</ItemCode><ItemName>פסטה אסם 500 גרם</ItemName><bIsWeighted>0</bIsWeighted><ItemPrice>5.90</ItemPrice></Item>"
+        "</Items></Root>",
+        encoding="utf-8",
+    )
+    with psycopg.connect(dsn) as conn:
+        cid = ensure_chain(conn, "RAMI_LEVY")
+        ingest_stores_file(
+            conn,
+            FIXTURES / "Stores7290058140886-000-20261127-050500.xml",
+            cid,
+            cbs_csv=DATA_DIR / "cbs_localities.csv",
+            coordinates_csv=DATA_DIR / "store_coordinates.csv",
+        )
+        assert ingest_price_full_file(conn, pf, cid).status == "SUCCESS"
+
+    calls: list[str] = []
+
+    def _fake_fetch(_client, bc: str) -> tuple[str | None, bool]:  # noqa: ANN001
+        calls.append(bc)
+        if bc == "7290000042442":
+            return "https://images.openfoodfacts.org/images/products/729/000/004/2442/front.200.jpg", True
+        return None, True  # 404 cached as checked with image_url=None
+
+    monkeypatch.setattr("app.api.v1.fetch_off_image_url", _fake_fetch)
+
+    client = TestClient(app)
+    r1 = client.post("/api/v1/products/images/resolve", json={"barcodes": ["7290000042442", "7290000060217"]})
+    assert r1.status_code == 200
+    assert r1.json()["images"]["7290000042442"] is not None
+    assert r1.json()["images"]["7290000060217"] is None
+    assert sorted(calls) == ["7290000042442", "7290000060217"]
+
+    # Second call uses DB cache (image_checked_at IS NOT NULL) -> zero external HTTP calls!
+    calls.clear()
+    r2 = client.post("/api/v1/products/images/resolve", json={"barcodes": ["7290000042442", "7290000060217"]})
+    assert r2.status_code == 200
+    assert calls == []
+
+    # Search endpoint immediately includes cached image_url and image_checked=True
+    r_search = client.get("/api/v1/products/search?q=חלב&lat=32.0158&lng=34.7874&radius_km=5")
+    assert r_search.status_code == 200
+    milk = next(p for p in r_search.json()["products"] if p["barcode"] == "7290000042442")
+    assert milk["image_checked"] is True
+    assert milk["image_url"].startswith("https://images.openfoodfacts.org/")

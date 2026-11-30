@@ -74,6 +74,8 @@ class Product(Base):
     search_text: Mapped[str] = mapped_column(Text, nullable=False)
     manufacturer: Mapped[str | None] = mapped_column(String(150), nullable=True)
     brand: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    image_checked_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     category_slug: Mapped[str | None] = mapped_column(String(80), ForeignKey("categories.slug"), nullable=True)
     normalized_amount: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
     normalized_unit: Mapped[str | None] = mapped_column(String(10), nullable=True)

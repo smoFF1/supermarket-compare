@@ -35,6 +35,13 @@ class CategoryOut(BaseModel):
     default_unit: str
 
 
+class StorePromoItemOut(BaseModel):
+    promo_id: str
+    description: str
+    is_club_only: bool = False
+    ends_at: dt.datetime | None = None
+
+
 class StorePriceOfferOut(BaseModel):
     store_id: int
     chain_id: str
@@ -53,6 +60,7 @@ class StorePriceOfferOut(BaseModel):
     has_promo: bool = False
     has_club_promo: bool = False
     promo_description: str | None = None
+    promotions: list[StorePromoItemOut] = Field(default_factory=list)
     stale: bool = False
 
 
@@ -61,6 +69,8 @@ class ProductSearchItemOut(BaseModel):
     display_name: str
     manufacturer: str | None = None
     brand: str | None = None
+    image_url: str | None = None
+    image_checked: bool = False
     category_slug: str | None = None
     normalized_amount: Decimal | None = None
     normalized_unit: str | None = None
@@ -70,6 +80,14 @@ class ProductSearchItemOut(BaseModel):
     min_price: Decimal | None = None
     max_price: Decimal | None = None
     store_prices: list[StorePriceOfferOut] = Field(default_factory=list)
+
+
+class ResolveImagesRequest(BaseModel):
+    barcodes: list[str] = Field(default_factory=list, max_length=40)
+
+
+class ResolveImagesResponse(BaseModel):
+    images: dict[str, str | None] = Field(default_factory=dict)
 
 
 class ProductSearchResponse(BaseModel):
@@ -83,6 +101,8 @@ class ProductPricesResponse(BaseModel):
     barcode: str
     display_name: str
     manufacturer: str | None = None
+    image_url: str | None = None
+    category_slug: str | None = None
     normalized_amount: Decimal | None = None
     normalized_unit: str | None = None
     pack_count: int = 1
