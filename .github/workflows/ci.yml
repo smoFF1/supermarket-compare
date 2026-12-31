@@ -22,6 +22,14 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=15
+    env:
+      POSTGRES_USER: supermarket
+      POSTGRES_PASSWORD: supermarket_ci_pw
+      POSTGRES_HOST: localhost
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: supermarket
+      IMAGE_FETCH_ENABLED: "false"
+      LLM_API_KEY: ""
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -31,14 +39,12 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-      - name: Run pytest suite
-        env:
-          POSTGRES_USER: supermarket
-          POSTGRES_PASSWORD: supermarket_ci_pw
-          POSTGRES_HOST: localhost
-          POSTGRES_PORT: "5432"
-          POSTGRES_DB: supermarket
-        run: pytest -v
+      - name: Verify Alembic migrations and zero schema drift
+        run: |
+          alembic upgrade head
+          alembic check
+      - name: Run offline pytest suite
+        run: python -m pytest -v
 
   frontend-build:
     runs-on: ubuntu-latest
