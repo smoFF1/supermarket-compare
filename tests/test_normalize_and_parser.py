@@ -177,3 +177,56 @@ def test_parse_promo_current_and_legacy_schemas() -> None:
     leg = parse_promo_full_xml(FIXTURES / "promo7290058140886-039-202611191202.xml")
     assert leg.store_code == "39"
     assert leg.rows_loaded > 0
+
+
+def test_non_finite_decimals_rejected_or_safely_ignored(tmp_path: Path) -> None:
+    # Direct size_parser checks for NaN / Infinity / -Infinity quantities
+    for bad_qty in ("NaN", "Infinity", "-Infinity"):
+        sz = extract_package_size(bad_qty, "גרם", "100 גרם", "מוצר ללא מידה")
+        assert (sz.normalized_amount, sz.normalized_unit, sz.pack_count, sz.size_source) == (
+            None,
+            None,
+            1,
+            "NONE",
+        )
+
+    # PriceFull XML with NaN / Infinity / -Infinity prices and NaN / Infinity quantities
+    pf_xml = tmp_path / "PriceFull7290058140886-001-050-20261127-120000.xml"
+    pf_xml.write_text(
+        "<Root><ChainID>7290058140886</ChainID><SubChainID>001</SubChainID><StoreID>050</StoreID><Items>"
+        "<Item><ItemCode>7290000042442</ItemCode><ItemName>מחיר NaN</ItemName><bIsWeighted>0</bIsWeighted>"
+        "<UnitQty>גרם</UnitQty><Quantity>500</Quantity><ItemPrice>NaN</ItemPrice></Item>"
+        "<Item><ItemCode>7290000066318</ItemCode><ItemName>מחיר אינסוף</ItemName><bIsWeighted>0</bIsWeighted>"
+        "<UnitQty>גרם</UnitQty><Quantity>500</Quantity><ItemPrice>Infinity</ItemPrice></Item>"
+        "<Item><ItemCode>7290000001005</ItemCode><ItemName>מחיר מינוס אינסוף</ItemName><bIsWeighted>0</bIsWeighted>"
+        "<UnitQty>גרם</UnitQty><Quantity>500</Quantity><ItemPrice>-Infinity</ItemPrice></Item>"
+        "<Item><ItemCode>7290000001012</ItemCode><ItemName>טחינה 250 גרם</ItemName><bIsWeighted>0</bIsWeighted>"
+        "<UnitQty>גרם</UnitQty><Quantity>NaN</Quantity><ItemPrice>9.90</ItemPrice></Item>"
+        "<Item><ItemCode>7290000001029</ItemCode><ItemName>מוצר ללא מידה בשם</ItemName><bIsWeighted>0</bIsWeighted>"
+        "<UnitQty>גרם</UnitQty><Quantity>Infinity</Quantity><ItemPrice>5.50</ItemPrice></Item>"
+        "</Items></Root>",
+        encoding="utf-8",
+    )
+    parsed = parse_price_full_xml(pf_xml)
+    assert parsed.rows_read == 5
+    assert parsed.rows_loaded == 2
+    assert parsed.rows_rejected == 3
+    assert parsed.rejected_nonpositive_price_count == 3
+
+    item_nan_qty = parsed.items["7290000001012"]
+    assert item_nan_qty.price == Decimal("9.90")
+    assert item_nan_qty.quantity is None
+    assert (item_nan_qty.normalized_amount, item_nan_qty.normalized_unit, item_nan_qty.size_source) == (
+        Decimal("250.00"),
+        "g",
+        "NAME_REGEX",
+    )
+
+    item_inf_qty = parsed.items["7290000001029"]
+    assert item_inf_qty.price == Decimal("5.50")
+    assert item_inf_qty.quantity is None
+    assert (item_inf_qty.normalized_amount, item_inf_qty.normalized_unit, item_inf_qty.size_source) == (
+        None,
+        None,
+        "NONE",
+    )

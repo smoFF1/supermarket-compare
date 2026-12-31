@@ -462,7 +462,7 @@ def parse_price_full_xml(
                     rej_nonpos_price += 1
                     _clear_completed_element(elem, "items")
                     continue
-                if price_val <= 0:
+                if not price_val.is_finite() or price_val <= 0:
                     rows_rejected += 1
                     rej_nonpos_price += 1
                     _clear_completed_element(elem, "items")
@@ -481,7 +481,9 @@ def parse_price_full_xml(
                 qty_dec: Decimal | None = None
                 if f.get("quantity"):
                     try:
-                        qty_dec = Decimal(f["quantity"]).quantize(Decimal("0.001"))
+                        q_raw = Decimal(f["quantity"])
+                        if q_raw.is_finite():
+                            qty_dec = q_raw.quantize(Decimal("0.001"))
                     except InvalidOperation:
                         qty_dec = None
 

@@ -176,7 +176,9 @@ def extract_package_size(
     qty_val: Decimal | None = None
     if quantity_raw is not None and str(quantity_raw).strip() != "":
         try:
-            qty_val = Decimal(str(quantity_raw).strip())
+            parsed_qty = Decimal(str(quantity_raw).strip())
+            if parsed_qty.is_finite():
+                qty_val = parsed_qty
         except InvalidOperation:
             qty_val = None
 
@@ -302,37 +304,44 @@ def resolve_product_size_and_name(
         }
 
     if gml:
-        # Bucket g/ml sizes within 2% tolerance (keeping g and ml strictly in separate buckets)
-        buckets: list[list[SizeResult]] = []
-        for s in gml:
-            placed = False
-            for b in buckets:
-                ref = b[0]
-                if ref.normalized_unit == s.normalized_unit and ref.normalized_amount and s.normalized_amount:
-                    hi = max(ref.normalized_amount, s.normalized_amount)
-                    lo = min(ref.normalized_amount, s.normalized_amount)
-                    if hi <= lo * Decimal("1.02"):
-                        b.append(s)
-                        placed = True
-                        break
-            if not placed:
-                buckets.append([s])
+        # Find all maximal 2%-tolerance clusters per unit on deterministically sorted observations
+        # so resolution and size_conflict are strictly invariant to input/chain order.
+        clusters: list[list[SizeResult]] = []
+        for unit in sorted({s.normalized_unit for s in gml if s.normalized_unit is not None}):
+            unit_items = sorted(
+                (s for s in gml if s.normalized_unit == unit),
+                key=lambda x: (x.normalized_amount or Decimal(0), x.pack_count, x.size_source),
+            )
+            n = len(unit_items)
+            right = 0
+            prev_right = -1
+            for left in range(n):
+                if right < left:
+                    right = left
+                lo = unit_items[left].normalized_amount or Decimal(0)
+                limit = lo * Decimal("1.02")
+                while right + 1 < n and (unit_items[right + 1].normalized_amount or Decimal(0)) <= limit:
+                    right += 1
+                if right > prev_right:
+                    clusters.append(unit_items[left : right + 1])
+                    prev_right = right
 
-        for b in buckets:
-            b.sort(key=lambda x: (x.normalized_amount or Decimal(0), x.pack_count, x.size_source))
-
-        buckets.sort(
-            key=lambda b: (
-                -len(b),
-                -max(x.pack_count for x in b),
-                -(b[len(b) // 2].normalized_amount or Decimal(0)),
-                b[len(b) // 2].normalized_unit or "",
+        clusters.sort(
+            key=lambda c: (
+                -len(c),
+                -max(x.pack_count for x in c),
+                -(c[len(c) // 2].normalized_amount or Decimal(0)),
+                c[len(c) // 2].normalized_unit or "",
+                c[len(c) // 2].size_source,
             )
         )
-        chosen = buckets[0][len(buckets[0]) // 2]
-        best_pack = max(x.pack_count for x in buckets[0])
+        best = clusters[0]
+        chosen = best[len(best) // 2]
+        best_pack = max(x.pack_count for x in best)
         # SPEC Section 5.3: contradictory g/ml sizes or incompatible non-unit units with NO strict majority (<= 50%)
-        is_conflict = len(buckets) > 1 and (len(buckets[0]) * 2 <= len(gml))
+        # or tied equally large distinct tolerance clusters set size_conflict = True.
+        has_tied_max_cluster = len(clusters) > 1 and len(clusters[1]) == len(best)
+        is_conflict = (len(best) * 2 <= len(gml)) or has_tied_max_cluster
         return {
             "display_name": display_name,
             "normalized_amount": chosen.normalized_amount,

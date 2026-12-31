@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
+import itertools
 import json
 from decimal import Decimal
 from pathlib import Path
@@ -125,6 +126,44 @@ def test_m3_size_parser_edge_cases_and_cross_chain_conflicts() -> None:
     ]
     res_inc = resolve_product_canonical(incompat_obs)
     assert res_inc["size_conflict"] is True
+
+
+def test_m3_size_conflict_permutation_invariance() -> None:
+    chain_ids = ["7290027600007", "7290058140886", "7290696200003", "7290803800003"]
+
+    # [100, 102, 104, 104]: unique largest 2%-tolerance cluster [102, 104, 104] (3/4 > 50%) -> no conflict
+    results_4: set[tuple[Decimal | None, str | None, bool]] = set()
+    for perm in itertools.permutations([100, 102, 104, 104]):
+        obs = [
+            {
+                "chain_id": chain_ids[idx],
+                "raw_name": "מוצר בדיקה",
+                "quantity": str(amt),
+                "unit_qty": "גרם",
+                "unit_of_measure": "100 גרם",
+            }
+            for idx, amt in enumerate(perm)
+        ]
+        res = resolve_product_canonical(obs)
+        results_4.add((res["normalized_amount"], res["normalized_unit"], bool(res["size_conflict"])))
+    assert results_4 == {(Decimal("104.00"), "g", False)}
+
+    # [100, 102, 104]: two equally large distinct 2%-tolerance clusters [100, 102] and [102, 104] -> size_conflict=True
+    results_3: set[tuple[Decimal | None, str | None, bool]] = set()
+    for perm in itertools.permutations([100, 102, 104]):
+        obs = [
+            {
+                "chain_id": chain_ids[idx],
+                "raw_name": "מוצר בדיקה",
+                "quantity": str(amt),
+                "unit_qty": "גרם",
+                "unit_of_measure": "100 גרם",
+            }
+            for idx, amt in enumerate(perm)
+        ]
+        res = resolve_product_canonical(obs)
+        results_3.add((res["normalized_amount"], res["normalized_unit"], bool(res["size_conflict"])))
+    assert results_3 == {(Decimal("104.00"), "g", True)}
 
 
 def test_m3_categories_taxonomy_covers_owner_basket_and_deterministic_rules() -> None:
