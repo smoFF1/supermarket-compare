@@ -507,22 +507,7 @@ def ingest_price_full_file(
             )
 
             # 3. Reconcile canonical display_name, size, size_conflict, and search_text deterministically
-            cur.execute(
-                """
-                UPDATE products p
-                   SET display_name = s.clean_name,
-                       search_text = s.search_text,
-                       normalized_amount = s.normalized_amount,
-                       normalized_unit = s.normalized_unit,
-                       pack_count = s.pack_count,
-                       size_source = s.size_source,
-                       size_conflict = FALSE
-                  FROM tmp_price_stage s
-                  JOIN tmp_obs_diff d ON d.barcode = s.barcode
-                 WHERE p.barcode = s.barcode
-                   AND (SELECT COUNT(*) FROM product_name_observations o WHERE o.barcode = p.barcode) = 1;
-                """
-            )
+            #    (preserving p.brand + categories.name_he in search_text and skipping MANUAL overrides)
             cur.execute(
                 """
                 SELECT o.barcode, o.chain_id, o.raw_name, o.quantity, o.unit_of_measure, o.unit_qty,
@@ -530,10 +515,8 @@ def ingest_price_full_file(
                   FROM product_name_observations o
                   JOIN products p ON p.barcode = o.barcode
                   LEFT JOIN categories c ON c.slug = p.category_slug
-                 WHERE o.barcode IN (
-                   SELECT d.barcode FROM tmp_obs_diff d
-                    WHERE (SELECT COUNT(*) FROM product_name_observations o2 WHERE o2.barcode = d.barcode) > 1
-                 )
+                 WHERE o.barcode IN (SELECT d.barcode FROM tmp_obs_diff d)
+                   AND p.classification_source <> 'MANUAL'
                  ORDER BY o.barcode ASC, o.chain_id ASC;
                 """
             )
@@ -603,7 +586,8 @@ def ingest_price_full_file(
                            size_conflict = r.size_conflict,
                            updated_at = %s
                       FROM tmp_resolved_products r
-                     WHERE p.barcode = r.barcode;
+                    WHERE p.barcode = r.barcode
+                      AND p.classification_source <> 'MANUAL';
                     """,
                     (seen_at,),
                 )
@@ -924,3 +908,267 @@ def ingest_promo_full_file(
             )
         conn.commit()
         return IngestionOutcome(chain_id, file_name, "PromoFull", "FAILED", error_summary=err)
+
+
+def load_categories_csv(csv_path: Path) -> list[dict[str, str | None]]:
+    """Validate and parse `data/categories.csv` (`slug,parent_slug,name_he,default_unit`)."""
+    if not csv_path.is_file():
+        raise FileNotFoundError(f"Categories CSV does not exist: {csv_path}")
+
+    rows_out: list[dict[str, str | None]] = []
+    seen_slugs: set[str] = set()
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
+        reader = csv.DictReader(fh)
+        required = {"slug", "parent_slug", "name_he", "default_unit"}
+        if not reader.fieldnames or not required.issubset(set(reader.fieldnames)):
+            raise ValueError(f"Invalid header in {csv_path}: expected {sorted(required)}")
+
+        for idx, row in enumerate(reader, start=2):
+            slug = (row.get("slug") or "").strip()
+            parent = (row.get("parent_slug") or "").strip() or None
+            name_he = (row.get("name_he") or "").strip()
+            default_unit = (row.get("default_unit") or "").strip()
+            if not slug or not name_he:
+                raise ValueError(f"Empty slug or name_he at {csv_path}:{idx}")
+            if slug in seen_slugs:
+                raise ValueError(f"Duplicate category slug '{slug}' at {csv_path}:{idx}")
+            if default_unit not in ("g", "ml", "unit"):
+                raise ValueError(f"Invalid default_unit '{default_unit}' for '{slug}' at {csv_path}:{idx}")
+            seen_slugs.add(slug)
+            rows_out.append(
+                {
+                    "slug": slug,
+                    "parent_slug": parent,
+                    "name_he": name_he,
+                    "default_unit": default_unit,
+                }
+            )
+
+    if "other" not in seen_slugs:
+        raise ValueError(f"Categories CSV {csv_path} must include fallback category 'other'")
+    for r in rows_out:
+        p = r["parent_slug"]
+        if p is not None and p not in seen_slugs:
+            raise ValueError(f"Category '{r['slug']}' references unknown parent_slug '{p}'")
+    return rows_out
+
+
+def seed_categories_from_csv(conn: psycopg.Connection, csv_path: Path) -> int:
+    """Idempotently upsert all canonical categories from `data/categories.csv` into `categories`."""
+    cat_rows = load_categories_csv(csv_path)
+    # Upsert parents (parent_slug IS NULL) first, then children
+    ordered = [r for r in cat_rows if r["parent_slug"] is None] + [
+        r for r in cat_rows if r["parent_slug"] is not None
+    ]
+    with conn.cursor() as cur:
+        for r in ordered:
+            cur.execute(
+                """
+                INSERT INTO categories (slug, parent_slug, name_he, default_unit)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (slug) DO UPDATE
+                  SET parent_slug = EXCLUDED.parent_slug,
+                      name_he = EXCLUDED.name_he,
+                      default_unit = EXCLUDED.default_unit;
+                """,
+                (r["slug"], r["parent_slug"], r["name_he"], r["default_unit"]),
+            )
+    conn.commit()
+    return len(ordered)
+
+
+def recompute_all_product_sizes(conn: psycopg.Connection) -> dict[str, object]:
+    """Idempotently recompute canonical display_name, package size, size_conflict, and search_text
+    across all products from `product_name_observations`, preserving MANUAL overrides and M3 enrichments,
+    and return SPEC Section 10 (A4) coverage metrics."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT o.barcode, o.chain_id, o.raw_name, o.quantity, o.unit_of_measure, o.unit_qty,
+                   p.manufacturer, p.brand, c.name_he, p.classification_source
+              FROM product_name_observations o
+              JOIN products p ON p.barcode = o.barcode
+              LEFT JOIN categories c ON c.slug = p.category_slug
+             ORDER BY o.barcode ASC, o.chain_id ASC;
+            """
+        )
+        obs_by_bc: dict[str, list[dict[str, object]]] = {}
+        extra_by_bc: dict[str, tuple[str | None, str | None, str | None, bool]] = {}
+        for bc, cid, rname, qty, uom, uq, mfg, brd, cat_he, cls_src in cur.fetchall():
+            bc_s = str(bc)
+            obs_by_bc.setdefault(bc_s, []).append(
+                {
+                    "chain_id": str(cid),
+                    "raw_name": str(rname),
+                    "quantity": Decimal(str(qty)) if qty is not None else None,
+                    "unit_of_measure": uom,
+                    "unit_qty": uq,
+                }
+            )
+            extra_by_bc[bc_s] = (mfg, brd, cat_he, str(cls_src) == "MANUAL")
+
+        manual_skipped = 0
+        to_update: list[tuple[object, ...]] = []
+        for bc, obs_list in obs_by_bc.items():
+            mfg, brd, cat_he, is_manual = extra_by_bc[bc]
+            if is_manual:
+                manual_skipped += 1
+                continue
+            resolved = resolve_product_canonical(obs_list)
+            dname = str(resolved["display_name"] or bc)[:255]
+            stext = normalize_search_text(dname, mfg, brd, cat_he)
+            to_update.append(
+                (
+                    bc,
+                    dname,
+                    stext,
+                    resolved["normalized_amount"],
+                    resolved["normalized_unit"],
+                    resolved["pack_count"],
+                    resolved["size_source"],
+                    resolved["size_conflict"],
+                )
+            )
+
+        if to_update:
+            cur.execute(
+                """
+                CREATE TEMP TABLE tmp_recompute_sizes (
+                  barcode VARCHAR(20) NOT NULL,
+                  display_name VARCHAR(255) NOT NULL,
+                  search_text TEXT NOT NULL,
+                  normalized_amount NUMERIC(10,2),
+                  normalized_unit VARCHAR(10),
+                  pack_count INT NOT NULL,
+                  size_source VARCHAR(20) NOT NULL,
+                  size_conflict BOOLEAN NOT NULL
+                ) ON COMMIT DROP;
+                """
+            )
+            with cur.copy(
+                """
+                COPY tmp_recompute_sizes (
+                  barcode, display_name, search_text, normalized_amount,
+                  normalized_unit, pack_count, size_source, size_conflict
+                ) FROM STDIN
+                """
+            ) as copy_res:
+                for row in to_update:
+                    copy_res.write_row(row)
+
+            cur.execute(
+                """
+                UPDATE products p
+                   SET display_name = r.display_name,
+                       search_text = r.search_text,
+                       normalized_amount = r.normalized_amount,
+                       normalized_unit = r.normalized_unit,
+                       pack_count = r.pack_count,
+                       size_source = r.size_source,
+                       size_conflict = r.size_conflict,
+                       updated_at = NOW()
+                  FROM tmp_recompute_sizes r
+                 WHERE p.barcode = r.barcode
+                   AND p.classification_source <> 'MANUAL'
+                   AND (
+                     p.display_name IS DISTINCT FROM r.display_name
+                     OR p.search_text IS DISTINCT FROM r.search_text
+                     OR p.normalized_amount IS DISTINCT FROM r.normalized_amount
+                     OR p.normalized_unit IS DISTINCT FROM r.normalized_unit
+                     OR p.pack_count IS DISTINCT FROM r.pack_count
+                     OR p.size_source IS DISTINCT FROM r.size_source
+                     OR p.size_conflict IS DISTINCT FROM r.size_conflict
+                   );
+                """
+            )
+            rows_changed = cur.rowcount
+        else:
+            rows_changed = 0
+
+        # Refresh search_text on MANUAL rows too in case category name_he changed
+        cur.execute(
+            """
+            SELECT p.barcode, p.display_name, p.manufacturer, p.brand, c.name_he, p.search_text
+              FROM products p
+              LEFT JOIN categories c ON c.slug = p.category_slug
+             WHERE p.classification_source = 'MANUAL';
+            """
+        )
+        for bc, dn, mfg, brd, cat_he, cur_st in cur.fetchall():
+            new_st = normalize_search_text(dn, mfg, brd, cat_he)
+            if new_st != cur_st:
+                cur.execute("UPDATE products SET search_text = %s WHERE barcode = %s;", (new_st, bc))
+
+        cur.execute(
+            """
+            SELECT COUNT(*) AS total,
+                   COUNT(*) FILTER (WHERE normalized_amount IS NOT NULL AND normalized_unit IN ('g', 'ml', 'unit')) AS resolved_any,
+                   COUNT(*) FILTER (WHERE normalized_amount IS NOT NULL AND normalized_unit IN ('g', 'ml')) AS resolved_gml,
+                   COUNT(*) FILTER (WHERE normalized_amount IS NOT NULL AND normalized_unit = 'unit') AS resolved_unit,
+                   COUNT(*) FILTER (WHERE normalized_amount IS NULL OR size_source = 'NONE') AS unresolved_none,
+                   COUNT(*) FILTER (WHERE size_source = 'XML_FIELDS') AS src_xml,
+                   COUNT(*) FILTER (WHERE size_source = 'NAME_REGEX') AS src_regex,
+                   COUNT(*) FILTER (WHERE size_source = 'NONE') AS src_none,
+                   COUNT(*) FILTER (WHERE size_conflict = TRUE) AS size_conflicts
+              FROM products;
+            """
+        )
+        (
+            total,
+            resolved_any,
+            resolved_gml,
+            resolved_unit,
+            unresolved_none,
+            src_xml,
+            src_regex,
+            src_none,
+            size_conflicts,
+        ) = cur.fetchone()
+
+        cur.execute(
+            """
+            WITH active_bcs AS (
+              SELECT DISTINCT v.barcode
+                FROM v_current_prices v
+                JOIN stores s ON s.id = v.store_id
+                JOIN chains c ON c.chain_id = s.chain_id
+               WHERE s.is_tracked = TRUE AND c.is_active = TRUE
+            )
+            SELECT COUNT(*),
+                   COUNT(*) FILTER (WHERE p.normalized_amount IS NOT NULL AND p.normalized_unit IN ('g', 'ml', 'unit')),
+                   COUNT(*) FILTER (WHERE p.normalized_amount IS NOT NULL AND p.normalized_unit IN ('g', 'ml')),
+                   COUNT(*) FILTER (WHERE p.size_conflict = TRUE)
+              FROM products p
+              JOIN active_bcs a ON a.barcode = p.barcode;
+            """
+        )
+        act_total, act_any, act_gml, act_conflicts = cur.fetchone()
+    conn.commit()
+
+    tot = int(total or 0)
+    act_tot = int(act_total or 0)
+    return {
+        "total_products": tot,
+        "rows_changed": int(rows_changed),
+        "manual_source_skipped": manual_skipped,
+        "resolved_any_count": int(resolved_any or 0),
+        "resolved_any_coverage_pct": round(100.0 * int(resolved_any or 0) / tot, 2) if tot else 0.0,
+        "resolved_gml_count": int(resolved_gml or 0),
+        "resolved_gml_coverage_pct": round(100.0 * int(resolved_gml or 0) / tot, 2) if tot else 0.0,
+        "resolved_unit_count": int(resolved_unit or 0),
+        "unresolved_none_count": int(unresolved_none or 0),
+        "by_size_source": {
+            "XML_FIELDS": int(src_xml or 0),
+            "NAME_REGEX": int(src_regex or 0),
+            "NONE": int(src_none or 0),
+        },
+        "size_conflict_count": int(size_conflicts or 0),
+        "active_products": {
+            "total": act_tot,
+            "resolved_any_count": int(act_any or 0),
+            "resolved_any_coverage_pct": round(100.0 * int(act_any or 0) / act_tot, 2) if act_tot else 0.0,
+            "resolved_gml_count": int(act_gml or 0),
+            "resolved_gml_coverage_pct": round(100.0 * int(act_gml or 0) / act_tot, 2) if act_tot else 0.0,
+            "size_conflict_count": int(act_conflicts or 0),
+        },
+    }

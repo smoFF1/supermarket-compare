@@ -102,6 +102,7 @@ def isolated_test_db() -> Generator[str, None, None]:
             ("m0004", "0004_review_hardening.py"),
             ("m0005", "0005_m2_1_cleanup.py"),
             ("m0006", "0006_m2_2_cleanup.py"),
+            ("m0007", "0007_m3_classification.py"),
         ):
             spec = importlib.util.spec_from_file_location(
                 mod_name, PROJECT_ROOT / "alembic" / "versions" / rel_file

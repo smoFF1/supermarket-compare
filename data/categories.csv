@@ -1,0 +1,51 @@
+slug,parent_slug,name_he,default_unit
+dairy_milk,,חלב,ml
+dairy_cottage,,קוטג',g
+dairy_white_cheese,,גבינה לבנה,g
+dairy_cream_salty_cheese,,גבינות שמנת בולגרית וצפתית,g
+dairy_yellow_cheese,,גבינה צהובה וגבינות קשות,g
+dairy_protein_pudding,,מעדני חלבון ויוגורט חלבון,g
+dairy_yogurt_desserts,,יוגורט ומעדני חלב,g
+dairy_butter_cream,,חמאה שמנת ומרגרינה,g
+eggs,,ביצים,unit
+poultry_packed,,חזה עוף והודו ארוז,g
+meat_frozen_processed,,בשר טחון קפוא המבורגר ונקניקים,g
+fish_frozen_packed,,דגים קפואים וארוזים,g
+canned_tuna_fish,,שימורי טונה ודגים,g
+canned_tomatoes_paste,,רסק עגבניות ועגבניות משומרות,g
+canned_vegetables_pickles,,שימורי ירקות תירס זיתים וחמוצים,g
+bakery_bread,,לחם פיתות ולחמניות,g
+bakery_crackers_cookies,,קרקרים פריכיות עוגות ועוגיות,g
+grains_rice,,אורז,g
+grains_pasta_noodles,,פסטה אטריות ופתיתים,g
+grains_oats,,שיבולת שועל וקוואקר,g
+breakfast_cereals,,דגני בוקר וגרנולה,g
+legumes_dry,,קטניות יבשות ובורגול,g
+baking_flour,,קמח וסולת,g
+baking_sugar,,סוכר וממתיקים,g
+oils_olive,,שמן זית,ml
+oils_cooking,,שמן קנולה ושמני בישול,ml
+spreads_tahini,,טחינה גולמית,g
+spreads_hummus,,חומוס וסלטים מצוננים,g
+spreads_sweet,,דבש ריבה שוקולד למריחה וחמאת בוטנים,g
+sauces_condiments,,רטבים קטשופ מיונז וחומץ,g
+salt,,מלח,g
+spices_seasonings,,פלפל שחור ותבלינים,g
+coffee,,קפה,g
+tea_infusions,,תה וחליטות,g
+beverages_water_soda,,מים מינרליים וסודה,ml
+beverages_soft_juices,,משקאות קלים ומיצים,ml
+beverages_milk_alternatives,,תחליפי חלב ומשקאות צמחיים,ml
+beverages_alcohol,,בירה יין ואלכוהול,ml
+snacks_salty_nuts,,חטיפים מלוחים פיצוחים ופופקורן,g
+snacks_chocolate_candy,,שוקולד ממתקים וחטיפי אנרגיה,g
+frozen_vegetables_fries,,ירקות קפואים וצ'יפס,g
+frozen_meals_pastries,,מאפים פיצות וארוחות קפואות,g
+frozen_ice_cream,,גלידות ושלגונים,ml
+produce_packed,,פירות ירקות ושום ארוזים,g
+baby_formula_food,,תמ"ל ומזון לתינוקות,g
+baby_diapers_wipes,,חיתולים ומגבונים לתינוק,unit
+cleaning_household,,חומרי ניקוי כביסה וכלים,ml
+paper_disposables,,נייר טואלט מגבות נייר וחד פעמי,unit
+personal_care_hygiene,,היגיינה טיפוח ומי פה,ml
+other,,אחר ושונות,unit

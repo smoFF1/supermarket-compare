@@ -22,8 +22,8 @@ ALEMBIC_ADVISORY_LOCK_ID = 729002026
 
 
 def include_object(object_, name, type_, reflected, compare_to):  # noqa: ARG001
-    # Ignore PostGIS internal tables and SQL views managed via raw DDL
-    if type_ == "table" and name in {"spatial_ref_sys", "topology", "layer", "v_current_prices"}:
+    # Ignore PostGIS/TIGER internal tables and SQL views managed via raw DDL
+    if type_ == "table" and name not in target_metadata.tables:
         return False
     return True
 

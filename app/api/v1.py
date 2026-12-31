@@ -484,14 +484,41 @@ def search_products(
     cat_rows = db.execute(
         text(
             r"""
+            WITH norm_cats AS (
+              SELECT slug,
+                     parent_slug,
+                     name_he,
+                     default_unit,
+                     TRIM(REGEXP_REPLACE(
+                       REGEXP_REPLACE(LOWER(name_he), '["''׳״`’“”]', '', 'g'),
+                       '[\-–—_,./\\()*+\[\]{}:;!?]+',
+                       ' ',
+                       'g'
+                     )) AS norm_name
+                FROM categories
+               WHERE slug <> 'other'
+            )
             SELECT slug, parent_slug, name_he, default_unit
-              FROM categories
-             WHERE name_he ILIKE :like_q ESCAPE '\' OR similarity(name_he, :norm_q) >= 0.3
-             ORDER BY similarity(name_he, :norm_q) DESC
+              FROM norm_cats
+             WHERE norm_name ILIKE :like_q ESCAPE '\'
+                OR similarity(norm_name, :norm_q) >= 0.3
+             ORDER BY CASE
+                        WHEN norm_name = :norm_q THEN 0
+                        WHEN norm_name LIKE :prefix_q ESCAPE '\' THEN 1
+                        WHEN norm_name LIKE :word_q ESCAPE '\' THEN 2
+                        ELSE 3
+                      END ASC,
+                      similarity(norm_name, :norm_q) DESC,
+                      slug ASC
              LIMIT 5;
             """
         ),
-        {"norm_q": norm_q, "like_q": f"%{escaped_q}%"},
+        {
+            "norm_q": norm_q,
+            "like_q": f"%{escaped_q}%",
+            "prefix_q": f"{escaped_q}%",
+            "word_q": f"% {escaped_q}%",
+        },
     ).mappings()
     matching_cats = [CategoryOut(**dict(r)) for r in cat_rows]
 

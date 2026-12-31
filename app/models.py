@@ -94,6 +94,10 @@ class Product(Base):
             "classification_status IN ('PENDING', 'DONE', 'NEEDS_REVIEW', 'FAILED')",
             name="ck_products_classification_status",
         ),
+        CheckConstraint(
+            "classification_source IN ('NONE', 'DETERMINISTIC', 'LLM', 'MANUAL')",
+            name="ck_products_classification_source",
+        ),
         CheckConstraint("pack_count >= 1", name="ck_products_pack_count_positive"),
         Index(
             "idx_products_search_trgm",
@@ -120,8 +124,10 @@ class Product(Base):
     price_ratio_suspect: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     attributes: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     classification_status: Mapped[str] = mapped_column(String(20), nullable=False, default="PENDING")
+    classification_source: Mapped[str] = mapped_column(String(20), nullable=False, default="NONE")
     confidence_score: Mapped[Decimal | None] = mapped_column(Numeric(3, 2), nullable=True)
     enrichment_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    review_reason: Mapped[str | None] = mapped_column(String(50), nullable=True)
     updated_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -218,10 +224,10 @@ class IngestionFile(Base):
     file_published_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     file_hash: Mapped[str] = mapped_column(CHAR(64), nullable=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False)
-    rows_read: Mapped[int] = mapped_column(Integer, default=0)
-    rows_loaded: Mapped[int] = mapped_column(Integer, default=0)
-    rows_rejected: Mapped[int] = mapped_column(Integer, default=0)
-    invalid_ean13_check_count: Mapped[int] = mapped_column(Integer, default=0)
+    rows_read: Mapped[int | None] = mapped_column(Integer, nullable=True, default=0)
+    rows_loaded: Mapped[int | None] = mapped_column(Integer, nullable=True, default=0)
+    rows_rejected: Mapped[int | None] = mapped_column(Integer, nullable=True, default=0)
+    invalid_ean13_check_count: Mapped[int | None] = mapped_column(Integer, nullable=True, default=0)
     rejected_weighted_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     rejected_short_code_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     rejected_invalid_check_digit_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
