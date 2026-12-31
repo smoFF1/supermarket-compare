@@ -12,6 +12,11 @@ from fastapi.responses import FileResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.common import (
+    _find_mismatch_suspect_barcodes,
+    _freshness_threshold_hours,
+    _is_chain_stale,
+)
 from app.config import get_settings
 from app.db import get_db, get_psycopg_conn
 from app.etl.images import (
@@ -25,6 +30,8 @@ from app.etl.images import (
     local_image_rel_url,
 )
 from app.etl.normalize import ISRAEL_TZ, is_suspect_price_mismatch, normalize_search_text
+from app.optimizer.schemas import BasketOptimizeRequest, BasketOptimizeResponse
+from app.optimizer.service import optimize_basket
 from app.schemas import (
     CategoryOut,
     ChainFreshnessOut,
@@ -62,55 +69,6 @@ def _warm_unchecked_images_bg(raw_dir: Path, barcodes: list[str]) -> None:
     finally:
         with _INFLIGHT_RESOLVE_LOCK:
             _INFLIGHT_RESOLVE_BARCODES.difference_update(barcodes)
-
-
-def _find_mismatch_suspect_barcodes(db: Session, suspect_barcodes: list[str]) -> set[str]:
-    """Among barcodes already flagged `price_ratio_suspect=True` (ratio > 2.5), return the subset
-    that also look like a barcode/pack mismatch (`^729000000\\d{4}$`, `^977`, or token Jaccard < 0.35)."""
-    if not suspect_barcodes:
-        return set()
-    obs_rows = db.execute(
-        text(
-            """
-            SELECT barcode, raw_name
-              FROM product_name_observations
-             WHERE barcode = ANY(:bcs)
-             ORDER BY barcode ASC, chain_id ASC;
-            """
-        ),
-        {"bcs": suspect_barcodes},
-    ).mappings()
-    names_by_bc: dict[str, list[str]] = {}
-    for r in obs_rows:
-        names_by_bc.setdefault(str(r["barcode"]), []).append(str(r["raw_name"]))
-    return {
-        bc
-        for bc in suspect_barcodes
-        if is_suspect_price_mismatch(bc, names_by_bc.get(bc, []))
-    }
-
-
-def _freshness_threshold_hours(now_utc: dt.datetime) -> float:
-    """SPEC Section 10: >72h across Shabbat/Sunday recovery & Israeli holidays, >48h on weekdays."""
-    now_il = now_utc.astimezone(ISRAEL_TZ)
-    if now_il.weekday() in (5, 6):
-        return 72.0
-    try:
-        import holidays
-
-        il_holidays = holidays.country_holidays("IL", years={now_il.year, now_il.year - 1})
-        if now_il.date() in il_holidays or (now_il.date() - dt.timedelta(days=1)) in il_holidays:
-            return 72.0
-    except Exception:  # noqa: BLE001
-        pass
-    return 48.0
-
-
-def _is_chain_stale(last_ok: dt.datetime | None, now_utc: dt.datetime) -> bool:
-    if last_ok is None:
-        return True
-    threshold_hours = _freshness_threshold_hours(now_utc)
-    return (now_utc - last_ok).total_seconds() > threshold_hours * 3600.0
 
 
 def _resolve_geo_params(
@@ -943,6 +901,14 @@ def compute_system_freshness(
         chains=chains_out,
         stores=stores_out,
     )
+
+
+@router.post("/basket/optimize", response_model=BasketOptimizeResponse)
+def optimize_basket_endpoint(
+    body: BasketOptimizeRequest,
+    db: Session = Depends(get_db),
+) -> BasketOptimizeResponse:
+    return optimize_basket(db, body)
 
 
 @router.get("/system/freshness", response_model=SystemFreshnessResponse)
