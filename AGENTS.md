@@ -22,3 +22,5 @@
 3. While iterating on code, run ONLY `make test-target FILE=...`; run `make check` once before commit.
 4. Never run live portal scraping (`make sync` / `run-daily`), `make rebuild`, or live LLM API calls unless explicitly asked by the user.
 5. Never read/print `.env` secrets or hardcode LLM model names; mock all LLM calls in `pytest`.
+6. Update `SPEC.md` **only once at the end of each completed milestone** (never mid-milestone): (a) append owner-approved deviations and calibrated `[to calibrate]` values to the top `Changelog`, and (b) mark completed milestones with status/date in Section 12.
+   Never silently rewrite original `SPEC.md` requirements.

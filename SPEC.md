@@ -4,6 +4,13 @@ Personal & Portfolio Project · Ready for Antigravity · Version 2.3 · 2026-11-
 
 This English file is the canonical specification. User-facing UI strings stay in Hebrew (RTL).
 
+### Changelog (M1–M3 — Post-Implementation Calibrations)
+
+- **M1–M2 active v1 chains & local image cache:** Finalized active Holon-area v1 scope at 60 tracked stores across `RAMI_LEVY` (12), `YOHANANOF` (8), and `SHUFERSAL` (40); daily `15:00` `Asia/Jerusalem` `PriceFull` + `PromoFull` sync; local-disk packshot cache (`IMAGE_FETCH_ENABLED=false` by default) with category icon fallback.
+- **M2.1–M2.2 Overpass coordinates & `price_ratio_suspect`:** Refined store coordinates via OpenStreetMap Overpass (`match_quality` = `precise` vs `needs_manual_check`), excluded never-synced stores from freshness/nearby endpoints, stripped promo text markers from canonical product names, and added `products.price_ratio_suspect` (`> 2.5x` cross-chain price spread) to flag single-unit vs multipack barcode collisions.
+- **M3 taxonomy, deterministic pre-classifier & provenance columns:** Seeded 50 canonical categories (`49` + `other`) in `data/categories.csv`; added `products.classification_source` (`NONE` / `DETERMINISTIC` / `LLM` / `MANUAL`, protecting `MANUAL` overrides on re-ingestion) and `products.review_reason` (`LOW_CONFIDENCE` / `PRICE_OUTLIER` / `INVALID_SCHEMA`); added a conservative unit-gated deterministic pre-classifier (`confidence_score = 1.00`) ahead of the LLM worker.
+- **M3 OpenAI-compatible `.env` LLM worker & calibrated outlier bounds:** Implemented generic OpenAI-compatible batch classifier (`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_BATCH_SIZE=50`, `LLM_RPM_LIMIT`, `LLM_REASONING_EFFORT`, closed 8-key explicit `attributes`, active multi-chain priority ordering, per-batch DB commits), verified on Free-Tier Gemini (`0` NIS, `100%` of `26,461` active products classified). Calibrated Section 5.4 statistical price-outlier bounds (`[to calibrate]`) to **`< 0.2x` or `> 5.0x`** of category median computed over **distinct active barcodes** (`min_category_barcodes = 5`, `price_per_100` for `g`/`ml` and `price_per_unit` for `unit`).
+
 ### Changelog (v2.3 — Post-Phase 0 Calibration)
 
 - **XML field names & Stores parser:** Price timestamp tag updated to `<PriceUpdateTime>` (not `PriceUpdateDate`); manufacturer tags documented as `<ManufactureName>`, `<ManufactureCountry>`, `<ManufactureItemDescription>`; `Stores` parser matches tags case-insensitively (`SubChainID`/`SubChainId`, `ZIPCode`/`ZipCode`) and accepts root `<Root>` or `<Chain>`.
@@ -379,14 +386,14 @@ Validate all payloads with Pydantic v2. For public deployment, add rate limiting
 
 ## 12. Milestones & Acceptance Criteria
 
-| Milestone | Scope | Acceptance Criteria |
-| --- | --- | --- |
-| **M0: Phase 0 (~2 hours)** | Local download of `Stores`, `PriceFull` (3+ stores per chain), `Price` (delta, capped) and `PromoFull`/`Promo` from candidate chains into `samples/`, plus analysis script | `PHASE0_REPORT.md` answers A1-A9 with real numbers and recommends 3-4 chains |
-| **M1: Vertical Slice (1 chain)** | Docker Compose, Alembic migrations, download/parse/load for 1 chain (`RAMI_LEVY`, tracked Holon stores), `<ItemStatus>` value-count inspection across chains, search and price API, minimal UI page | Re-running ingestion creates zero duplicates; `ingestion_files` populated; searching `"חלב"` returns per-store prices; `<ItemStatus>` value counts per chain inspected and reported |
-| **M2: All v1 Chains** | Remaining chains, store coordinates CSV, daily `PromoFull` flags (`ClubID` 0 vs club-only), freshness tracking, stale-chain warning, `data/owner_basket.csv` coverage report | `>= 95%` of files ingest cleanly; every tracked store has valid coordinates |
-| **M3: Size & Categories** | Deterministic size parser (`UnitQty` + `UnitOfMeasure` fallback, name regex on `unit` items, majority vote & `size_conflict`), LLM classifier worker, statistical outlier detection, review CLI | Section 10 accuracy/coverage metrics reported and meet targets (or gaps explained) |
-| **M4: Basket Optimizer** | Optimization engine and `POST /basket/optimize` | All Section 10 optimizer tests pass; P95 latency `< 300ms` for a 40-item basket `[to calibrate]` |
-| **M5: UI, Deployment & README** | Complete React PWA, location selection, sample basket, single-server deployment in Israel, architectural README | Live over HTTPS, works cleanly on mobile, displays all required disclaimers |
+| Milestone | Status | Scope | Acceptance Criteria |
+| --- | --- | --- | --- |
+| **M0: Phase 0 (~2 hours)** | Completed (`2026-11-30`) | Local download of `Stores`, `PriceFull` (3+ stores per chain), `Price` (delta, capped) and `PromoFull`/`Promo` from candidate chains into `samples/`, plus analysis script | `PHASE0_REPORT.md` answers A1-A9 with real numbers and recommends 3-4 chains |
+| **M1: Vertical Slice (1 chain)** | Completed (`2026-11-30`) | Docker Compose, Alembic migrations, download/parse/load for 1 chain (`RAMI_LEVY`, tracked Holon stores), `<ItemStatus>` value-count inspection across chains, search and price API, minimal UI page | Re-running ingestion creates zero duplicates; `ingestion_files` populated; searching `"חלב"` returns per-store prices; `<ItemStatus>` value counts per chain inspected and reported |
+| **M2: All v1 Chains** | Completed (`2026-12-07`) | Remaining chains, store coordinates CSV, daily `PromoFull` flags (`ClubID` 0 vs club-only), freshness tracking, stale-chain warning, `data/owner_basket.csv` coverage report | `>= 95%` of files ingest cleanly; every tracked store has valid coordinates |
+| **M3: Size & Categories** | Completed (`2026-12-31`) | Deterministic size parser (`UnitQty` + `UnitOfMeasure` fallback, name regex on `unit` items, majority vote & `size_conflict`), LLM classifier worker, statistical outlier detection, review CLI | Section 10 accuracy/coverage metrics reported and meet targets (or gaps explained) |
+| **M4: Basket Optimizer** | Pending | Optimization engine and `POST /basket/optimize` | All Section 10 optimizer tests pass; P95 latency `< 300ms` for a 40-item basket `[to calibrate]` |
+| **M5: UI, Deployment & README** | Pending | Complete React PWA, location selection, sample basket, single-server deployment in Israel, architectural README | Live over HTTPS, works cleanly on mobile, displays all required disclaimers |
 
 ### v1.5 (Portfolio Layer, after M0-M5 complete)
 
